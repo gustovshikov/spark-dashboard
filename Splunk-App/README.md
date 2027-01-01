@@ -100,14 +100,32 @@ metric events to `ai-perf` (`event:"metric"` + `metric_name:*`). GPU events go
 to the configured events index either way
 (`sourcetype=spark_dashboard_gpu_event`).
 
-Metrics used (all `avg()` over a rolling window):
+### Reading throughput and counters
+
+PREFILL and DECODE use `window_prompt_tokens_per_sec` and `window_tokens_per_sec`.
+These rates cover the time between engine samples at successive exports, not
+just the last poll. A 96-token burst in a five-second window reads 19.2 tok/s,
+not the model's active decoding speed. Zero is a valid reading.
+
+If a window rate is missing, Events falls back to the original poll rate per
+sample, before averaging. Metrics uses the poll average only when the bucket
+has no window rate. In a mixed-version Metrics selection, window readings
+therefore take priority over legacy readings. Both modes work with older
+collectors without reindexing.
+
+LIVE and count tiles use the latest available five-second bucket. Each bucket
+averages the selected samples, not a sum across engines. The separate peak
+counter is the highest observed generation counter, **not** a lifetime total
+across restarts. Latency and the AVG tiles retain their ten-minute averages.
+
+Metrics used:
 
 | Group | Metrics |
 |---|---|
 | GPU `i` | `gpu{i}.utilization_pct`, `gpu{i}.temperature_celsius`, `gpu{i}.power_watts`, `gpu{i}.memory_used_bytes`, `gpu{i}.memory_total_bytes` |
 | System | `cpu.utilization_pct`, `memory.used_bytes`, `memory.available_bytes`, `disk.read_bytes_per_sec`, `disk.write_bytes_per_sec`, `network.rx_bytes_per_sec`, `network.tx_bytes_per_sec` |
-| Engine (any detected engine: vllm, sglang, ollama, llamacpp, strata, infernix, basalt) | `inference_engine`/`model` identity fields, bare names: `{prompt_tokens_per_sec, avg_prompt_tokens_per_sec, per_request_prompt_tps, total_prompt_tokens, tokens_per_sec, avg_tokens_per_sec, per_request_tps, total_generation_tokens, ttft_ms, e2e_latency_ms, queue_time_ms, inter_token_latency_ms, avg_batch_size, req_running, req_waiting, total_requests, swapped_requests, preemptions_total, kv_cache_percent, prefix_cache_hit_rate, prefix_cache_queries_total, spec_decode_acceptance_rate, spec_decode_accepted_tokens_total, spec_decode_draft_tokens_total}`, plus the `model` field (the served model; the launch alias when the operator set one). The inter-token tile reads `inter_token_latency_ms`, **not** `tpot_ms` — only vLLM's adapter ever fills `tpot_ms`, while every engine fills `inter_token_latency_ms` |
-| Liveness | `count(tokens_per_sec)` on the selected engine (feed pill, 3 m); HEC pill = `avg(spark_dashboard.connectivity.test)` (5 m) — shows **"unconfigured"** while no recent value exists; that metric is only emitted on the manual "Test" click in the web UI, so a rolling "live" is impossible with it |
+| Engine (any detected engine: vllm, sglang, ollama, llamacpp, strata, infernix, basalt) | `inference_engine`/`model` identity fields, bare names: `{window_prompt_tokens_per_sec, window_tokens_per_sec, prompt_tokens_per_sec, avg_prompt_tokens_per_sec, per_request_prompt_tps, total_prompt_tokens, tokens_per_sec, avg_tokens_per_sec, per_request_tps, total_generation_tokens, ttft_ms, e2e_latency_ms, queue_time_ms, inter_token_latency_ms, avg_batch_size, req_running, req_waiting, total_requests, swapped_requests, preemptions_total, kv_cache_percent, prefix_cache_hit_rate, prefix_cache_queries_total, spec_decode_acceptance_rate, spec_decode_accepted_tokens_total, spec_decode_draft_tokens_total}`, plus the `model` field (the served model; the launch alias when the operator set one). The inter-token tile reads `inter_token_latency_ms`, **not** `tpot_ms` — only vLLM's adapter ever fills `tpot_ms`, while every engine fills `inter_token_latency_ms` |
+| Liveness | Feed: `count(tokens_per_sec)` for the selected engine over 3 m. HEC: latest connectivity heartbeat in the last hour (down after 180 s, unconfigured if none). |
 
 ## Install
 
@@ -140,21 +158,17 @@ app's **default** context (`default/data/ui/views/`).
 
 ## Definition
 
-- 83 visualizations: 34 single-value, 3 radial gauges, 14 line charts,
+- 84 visualizations: 35 single-value, 3 radial gauges, 14 line charts,
   16 markdown labels, 15 rectangles, 1 table.
 - **24 data sources in the base+chain layout** (perf-tuned 2026-08-22, see
-  `perf/REPORT.md`): 2 `ds.search` bases — `ds_base_engine` (24 bare engine
-  columns, filtered by the dropdown tokens `inference_engine=$engine$ AND
-  model=$model$`) and `ds_base_hw` (12 hardware columns), each
-  `mstats ... span=10s where index=ai-perf earliest=-10m`, `refresh: 5s` — plus
+  `perf/REPORT.md`): 2 `ds.search` bases — `ds_base_engine` (24 output columns, filtered by the dropdown tokens `inference_engine=$engine$ AND
+  model=$model$`) and `ds_base_hw` (12 hardware columns). Both refresh every
+  5 s over 10 m, with 5 s engine buckets and 10 s hardware buckets. They feed
   **16 `ds.chain` sources** (`options.extend` → a base; 14 chart chains
   `| fields _time, <cols>` + the chart's original eval/fields tail, 2 single-value
-  chains `| stats avg(...)`), 2 dropdown option-list sources (`ds_input_engines`,
-  `ds_input_models` — plain searches, identical in both modes apart from the
-  index), and 3 standalone `ds.search` (events, feed
-  3 m, HEC 5 m). Chains inherit the base refresh and run in-process (0 extra
-  search jobs): the server executes **5 jobs per 5 s cycle** instead of 27
-  (−81 % jobs, −70 % server time, −87 % scanned buckets, measured live).
+  chains). There are also 2 dropdown sources (`ds_input_engines`,
+  `ds_input_models`) and 4 standalone searches (events, feed, HEC and peak
+  counter). Chains inherit the base refresh and add no search jobs.
 - Layout: absolute, 2500×1400 canvas, `backgroundColor #08080a` (the user's
   2026-08-22 cosmetic revision; `perf/spark-dashboard.baseline.json` holds the
   pre-perf-tuning copy).
@@ -168,11 +182,12 @@ app's **default** context (`default/data/ui/views/`).
   not, because the exporter repeats the host fields in every engine event, so
   `avg()` is identical regardless of which engine is selected.
 
-### Query patterns (verified live on Splunk 10.4)
+### Query patterns
 
 ```spl
 # BASE search (ds.search, refresh 5s) — one wide mstats per domain
-| mstats avg(prompt_tokens_per_sec) AS prompt_live, avg(tokens_per_sec) AS decode_live, ... span=10s where index=ai-perf AND inference_engine=$engine$ AND model=$model$ earliest=-10m
+| mstats avg(prompt_tokens_per_sec) AS prompt_live, avg(window_prompt_tokens_per_sec) AS prompt_window, ... span=5s where index=ai-perf AND inference_engine=$engine$ AND model=$model$ earliest=-10m
+| eval prompt_live=coalesce(prompt_window,prompt_live), ref_time=now()
 
 # CHAIN (ds.chain, options.extend = the base; NO refresh of its own)
 | fields _time, prompt_live, prompt_avg, prompt_perreq
@@ -267,8 +282,7 @@ node Splunk-App/perf/live-capture.js <label> [seconds=90]   # run while a dashbo
 
 - 5 s poll instead of 1 s push; per-panel rolling windows (10 m bases)
   instead of the original 300 s chart window at 1 Hz (3× the points).
-- Engine "current value" tiles show 10 m averages (chained over the 10-min
-  base); the original shows the latest sample.
+- LIVE tiles show the latest bucket, not the last individual engine poll.
 - Hardware cards: the original renders 4 GPU cards; this instance exports 1
   GPU, so the dashboard shows GPU 0 (the generator is trivially extendable to
   `gpu1`–`gpu3`).
