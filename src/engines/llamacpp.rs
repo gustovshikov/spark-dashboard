@@ -325,6 +325,10 @@ impl EngineAdapter for LlamaCppAdapter {
         resolution(answer, self.served_model.as_deref())
     }
 
+    async fn counters_reset(&self) -> bool {
+        lock(&self.warmup).counters_reset
+    }
+
     async fn get_metrics(&self) -> Option<EngineMetrics> {
         // A server that cannot be reached is offline, not off: nothing is
         // latched before it answers.
@@ -1960,6 +1964,31 @@ mod tests {
             "{second:?}"
         );
         assert_eq!(second.total_generation_tokens, Some(0));
+    }
+
+    #[tokio::test]
+    async fn idle_attach_then_restart_refreshes_model_and_resumes_rates() {
+        let tick = Arc::new(AtomicUsize::new(0));
+        let served = tick.clone();
+        let server = llama_server(move |path| match (path, served.load(Ordering::SeqCst)) {
+            ("/metrics", 0 | 2 | 3) => (200, METRICS_ZERO.into()),
+            ("/models", 2..) => (200, MODELS.replace(MODEL_PATH, "new.gguf")),
+            _ => idle(path),
+        })
+        .await;
+        let mut state = EngineState::new(Box::new(adapter(&server.url)), DeploymentMode::Native);
+        for i in 0..5 {
+            tick.store(i, Ordering::SeqCst);
+            let snapshot = state.poll().await;
+            let m = snapshot.metrics.unwrap();
+            assert_eq!(m.warming_up, i == 2);
+            assert!(m.prompt_tokens_per_sec.is_none_or(|rate| rate >= 0.0));
+            if i == 4 {
+                assert!(m.tokens_per_sec.is_some_and(|rate| rate > 0.0));
+            }
+            let expected = if i < 2 { MODEL_PATH } else { "new.gguf" };
+            assert_eq!(snapshot.model.unwrap().name, expected);
+        }
     }
 
     /// The mean ITL is the requests' own: seconds over tokens of the

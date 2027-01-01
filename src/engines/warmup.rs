@@ -46,6 +46,10 @@ pub struct WarmupTracker {
     /// carries reads as zero requests forever, and warmup never ends.
     trigger_key: &'static str,
     state: WarmupState,
+    // A baseline captured while idle is all zeros: only the previous
+    // scrape can reveal a subsequent drop back to zero.
+    last_counters: HashMap<String, f64>,
+    pub(super) counters_reset: bool,
 }
 
 /// Result of a single `observe()` call. Callers should:
@@ -83,6 +87,8 @@ impl WarmupTracker {
         Self {
             skip_requests,
             trigger_key,
+            last_counters: HashMap::new(),
+            counters_reset: false,
             state: WarmupState::Warming {
                 initial_total: None,
             },
@@ -98,6 +104,23 @@ impl WarmupTracker {
             .get(self.trigger_key)
             .map(|v| *v as u64)
             .unwrap_or(0);
+
+        self.counters_reset = parsed.counters.iter().any(|(key, current)| {
+            self.last_counters
+                .get(key)
+                .is_some_and(|last| current < last)
+        });
+        self.last_counters.clone_from(&parsed.counters);
+        if self.counters_reset {
+            self.state = WarmupState::Warming {
+                initial_total: Some(current_total),
+            };
+            return WarmupOutput {
+                warming_up: true,
+                just_transitioned: false,
+                adjusted: clone_passthrough(parsed),
+            };
+        }
 
         match &self.state {
             WarmupState::Warming { initial_total } => {
@@ -149,20 +172,6 @@ impl WarmupTracker {
                 }
             }
             WarmupState::Active { baseline } => {
-                if counter_regression(parsed, baseline) {
-                    // Engine restarted (counter dropped). Re-enter warming
-                    // with a fresh cursor so the next `skip_requests` are
-                    // treated as warmup.
-                    self.state = WarmupState::Warming {
-                        initial_total: Some(current_total),
-                    };
-                    return WarmupOutput {
-                        warming_up: true,
-                        just_transitioned: false,
-                        adjusted: clone_passthrough(parsed),
-                    };
-                }
-
                 let adjusted = subtract_baseline(parsed, baseline);
                 WarmupOutput {
                     warming_up: false,
@@ -180,21 +189,6 @@ impl WarmupTracker {
 /// remain populated.
 fn clone_passthrough(parsed: &ParsedMetrics) -> ParsedMetrics {
     parsed.clone()
-}
-
-/// Returns true if any baselined counter has dropped below its baseline value
-/// — the canonical "engine restarted" signal. We compare every baselined key,
-/// not just the trigger, because a partial restart that resets only some
-/// counters is still a restart and still warrants re-baselining.
-fn counter_regression(parsed: &ParsedMetrics, baseline: &HistogramBaseline) -> bool {
-    for (key, baseline_val) in &baseline.counters {
-        if let Some(current) = parsed.counters.get(key) {
-            if *current < *baseline_val {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 /// Compute `parsed - baseline` for every counter and histogram while leaving
@@ -457,6 +451,17 @@ mod tests {
             WarmupState::Warming { initial_total } => assert_eq!(*initial_total, Some(1)),
             _ => panic!("should be warming again"),
         }
+    }
+
+    #[test]
+    fn restart_after_idle_attach_rebaselines_even_if_only_tokens_drop() {
+        let mut t = WarmupTracker::new(0, TRIGGER_COUNT_KEY);
+        let scrape = |tokens| metrics(&[(TRIGGER_COUNT_KEY, 0.0), ("tokens", tokens)], &[], &[]);
+        assert!(t.observe(&scrape(0.0)).just_transitioned);
+        assert_eq!(t.observe(&scrape(100.0)).adjusted.counters["tokens"], 100.0);
+        assert!(t.observe(&scrape(5.0)).warming_up);
+        assert!(t.observe(&scrape(10.0)).just_transitioned);
+        assert_eq!(t.observe(&scrape(13.0)).adjusted.counters["tokens"], 3.0);
     }
 
     #[test]

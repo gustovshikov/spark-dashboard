@@ -23,6 +23,9 @@ pub struct DetectedEngine {
     /// for the container. Matched against NVML's per-device compute-process
     /// lists to attribute the engine to the GPU(s) it runs on.
     pub pids: Vec<u32>,
+    /// Launch identity, separate from workers and long-lived container
+    /// wrappers that also belong to the GPU attribution set.
+    pub server_pids: Vec<u32>,
     /// Docker container id (full) when discovered via the Docker scan layer;
     /// `None` for natively-detected engines. Used by the log viewer to stream
     /// the same container the dashboard is showing metrics for, rather than
@@ -55,6 +58,7 @@ impl std::fmt::Debug for DetectedEngine {
             .field("deployment_mode", &self.deployment_mode)
             .field("served_model", &self.served_model)
             .field("pids", &self.pids)
+            .field("server_pids", &self.server_pids)
             .field("container_id", &self.container_id)
             .field("fallback_endpoints", &self.fallback_endpoints)
             .field("log_file", &self.log_file)
@@ -218,6 +222,9 @@ fn join_on_endpoint(candidates: &mut Vec<DetectedEngine>, candidate: DetectedEng
         }
     }
     existing.pids.sort_unstable();
+    existing.server_pids.extend(candidate.server_pids);
+    existing.server_pids.sort_unstable();
+    existing.server_pids.dedup();
     if existing.container_id.is_none() {
         existing.container_id = candidate.container_id;
     }
@@ -275,6 +282,7 @@ fn absorb_container_processes(
             return true;
         }
         c.pids.retain(|pid| !container.pids.contains(pid));
+        c.server_pids.retain(|pid| !container.pids.contains(pid));
         if !c.pids.is_empty() {
             return true;
         }
@@ -1274,7 +1282,7 @@ fn engines_from_processes(
         let log_file = parse_log_file_from_args(cmd);
         match seen_endpoints.get(&(engine_type.clone(), endpoint.clone())) {
             Some(&slot) => {
-                detected[slot].pids.push(pid);
+                detected[slot].server_pids.push(pid);
                 // The launch flags live in whichever process carries them — for
                 // Strata that is the Python front, which is not necessarily the
                 // first process to establish this endpoint — so a slot that
@@ -1294,7 +1302,8 @@ fn engines_from_processes(
                     endpoint,
                     deployment_mode: DeploymentMode::Native,
                     served_model,
-                    pids: vec![pid],
+                    pids: Vec::new(),
+                    server_pids: vec![pid],
                     container_id: None,
                     fallback_endpoints,
                     log_file,
@@ -1311,7 +1320,7 @@ fn engines_from_processes(
     // root PID. Re-read every detection tick, so a newly loaded model's
     // runner joins its engine.
     for d in &mut detected {
-        d.pids = expand_pid_tree(&d.pids, &tree);
+        d.pids = expand_pid_tree(&d.server_pids, &tree);
     }
     detected
 }
@@ -1867,20 +1876,21 @@ pub async fn detect_docker_engines() -> Vec<DetectedEngine> {
         //
         // They are also read for containers nothing else classifies: they
         // decide those alone (see `class_from_processes`).
-        let mut pids: Vec<u32> = Vec::new();
+        let mut top_pids = Vec::new();
         let mut commands: Vec<String> = Vec::new();
         if !container_id.is_empty() {
             let top_opts = TopOptionsBuilder::default().ps_args("-eo pid,args").build();
             match docker.top_processes(container_id, Some(top_opts)).await {
                 Ok(top) => {
                     for row in top.processes.iter().flatten() {
-                        pids.extend(parse_pid_from_top_row(row));
+                        top_pids.push(parse_pid_from_top_row(row));
                         commands.push(top_row_command(row));
                     }
                 }
                 Err(e) => tracing::debug!("docker top failed for {}: {}", container_id, e),
             }
         }
+        let mut pids: Vec<_> = top_pids.iter().flatten().copied().collect();
         pids.sort_unstable();
         pids.dedup();
 
@@ -1922,6 +1932,18 @@ pub async fn detect_docker_engines() -> Vec<DetectedEngine> {
                 container.image.as_deref().unwrap_or("?"),
             );
             continue;
+        }
+
+        // Keep the row alignment until the engine type is known: an
+        // unparseable PID must not shift the remaining commands by one.
+        let mut server_pids: Vec<_> = top_pids
+            .into_iter()
+            .zip(&commands)
+            .filter(|(_, cmd)| runs_engine(cmd, &engine_type))
+            .filter_map(|(pid, _)| pid)
+            .collect();
+        if server_pids.is_empty() {
+            server_pids.clone_from(&pids);
         }
 
         // Where the host reaches the container: its published ports and its
@@ -2061,6 +2083,7 @@ pub async fn detect_docker_engines() -> Vec<DetectedEngine> {
             deployment_mode: DeploymentMode::Docker,
             served_model,
             pids,
+            server_pids,
             container_id: container.id.clone(),
             fallback_endpoints,
             // shortcut: a container's key is never read from its environment or
@@ -2695,6 +2718,7 @@ mod tests {
             deployment_mode: mode,
             served_model: None,
             pids: pids.to_vec(),
+            server_pids: pids.to_vec(),
             container_id: None,
             fallback_endpoints: Vec::new(),
             log_file: None,
@@ -2980,6 +3004,35 @@ mod tests {
             endpoints,
             vec!["http://localhost:30000", "http://localhost:8000"]
         );
+    }
+
+    #[tokio::test]
+    async fn a_new_server_on_the_same_endpoint_replaces_the_launch_hint() {
+        use super::super::{register_detection, test_server::TestServer};
+        let server = TestServer::start(|_| (401, String::new())).await;
+        let mut map = HashMap::new();
+        let mut keys = HashMap::new();
+        let client = reqwest::Client::new();
+        let mut pinned = HashSet::new();
+        for (pid, hint, expected) in [
+            (10, "first", "first"),
+            (10, "alias", "first"),
+            (20, "second", "second"),
+            (30, "third", "second"),
+        ] {
+            let cmd = format!("vllm serve {hint} --port 8000");
+            let mut d = scan(&[(pid, None, &cmd), (99, Some(pid), "worker")]).remove(0);
+            d.endpoint = server.url.clone();
+            if pid == 30 {
+                pinned.insert((d.engine_type.clone(), d.endpoint.clone()));
+            }
+            let state = register_detection(&mut map, &mut keys, &d, &client, &pinned);
+            // The API refuses metadata: only the launch hint can name it.
+            let model = state.adapter.get_model_info().await.model.unwrap();
+            assert_eq!(model.name, expected);
+            assert_eq!(state.model_hint.as_deref(), Some(expected));
+            state.pids.clear(); // a missed detection between rounds
+        }
     }
 
     /// Several processes of one server on one endpoint (workers forked with

@@ -650,6 +650,11 @@ pub trait EngineAdapter: Send + Sync {
     async fn health_check(&self) -> EngineStatus;
     async fn get_model_info(&self) -> ModelResolution;
     async fn get_metrics(&self) -> Option<EngineMetrics>;
+    /// Did the last successful scrape see a restart? Initial warmup alone
+    /// isn't a restart, and counters can reset even while still warming.
+    async fn counters_reset(&self) -> bool {
+        false
+    }
     /// Requests that finished since the previous call to this method. The
     /// poll loop calls it once per tick and merges the result with the
     /// engine's log-tail rows into `EngineSnapshot::recent_requests`.
@@ -733,6 +738,10 @@ pub struct EngineState {
     /// Host-namespace PIDs from the most recent detection tick. Empty for
     /// manual overrides until process/Docker detection also finds the engine.
     pub pids: Vec<u32>,
+    /// Last known launch, retained even when a scan misses the server.
+    server_pids: Vec<u32>,
+    /// A restart or recovery warrants checking the launch before the next poll.
+    needs_detection: bool,
     /// Docker container id captured at detection time (Linux Docker scan only).
     /// Forwarded into each `EngineSnapshot` for the log viewer to consume.
     pub container_id: Option<String>,
@@ -765,6 +774,8 @@ impl EngineState {
             model_fetched_at: None,
             model_attempted_at: None,
             pids: Vec::new(),
+            server_pids: Vec::new(),
+            needs_detection: false,
             container_id: None,
             request_log: None,
         }
@@ -919,6 +930,13 @@ impl EngineState {
     async fn poll(&mut self) -> EngineSnapshot {
         let health = self.adapter.health_check().await;
         let success = matches!(health, EngineStatus::Running | EngineStatus::Loading);
+        // A launch can fit inside the three-failure grace period and
+        // already have higher counters than the one it replaced.
+        self.needs_detection = (success && self.consecutive_failures > 0)
+            || (health == EngineStatus::Loading && self.model_attempted_at.is_some());
+        if self.needs_detection {
+            self.invalidate_model_cache();
+        }
         self.record_probe_result(success);
 
         // Use the health-check returned status for the snapshot
@@ -931,11 +949,12 @@ impl EngineState {
         // visible. An engine still loading its model (llama.cpp answers 503
         // "Loading model" on every route) is asked once it runs, rather than
         // recorded as unavailable for the retry cooldown.
-        if status == EngineStatus::Running && self.should_fetch_model() {
-            let fetched = self.adapter.get_model_info().await;
-            self.cache_model(fetched);
-        }
-        let model = self.cached_model.clone();
+        let running = success && status == EngineStatus::Running;
+        let mut fetched = if running && self.should_fetch_model() {
+            Some(self.adapter.get_model_info().await)
+        } else {
+            None
+        };
 
         let sampled_at_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -946,6 +965,21 @@ impl EngineState {
         } else {
             None
         };
+
+        // Keep the initial model probe before metrics (llama.cpp learns
+        // whether /slots exists there), but don't publish a previous launch's
+        // cached name if this scrape was the first sign of a restart.
+        if metrics.is_some() && self.adapter.counters_reset().await {
+            self.needs_detection = true;
+            self.invalidate_model_cache();
+            if running && fetched.is_none() {
+                fetched = Some(self.adapter.get_model_info().await);
+            }
+        }
+        if let Some(resolution) = fetched {
+            self.cache_model(resolution);
+        }
+        let model = self.cached_model.clone();
 
         // What an engine serving several models has loaded changes from one
         // tick to the next, so it is re-read on every tick the engine answers;
@@ -1256,6 +1290,62 @@ fn adopt_container(state: &mut EngineState, container_id: Option<&str>) -> bool 
     true
 }
 
+fn register_detection<'a>(
+    engine_map: &'a mut HashMap<(EngineType, String), EngineState>,
+    discovered_keys: &mut HashMap<String, String>,
+    d: &detector::DetectedEngine,
+    client: &reqwest::Client,
+    overrides: &std::collections::HashSet<(EngineType, String)>,
+) -> &'a mut EngineState {
+    let key = (d.engine_type.clone(), d.endpoint.clone());
+    // The adapter owns its launch hint. Only disjoint, known server PID
+    // sets prove a new launch; Docker and host scans can name it differently.
+    if !overrides.contains(&key)
+        && !d.server_pids.is_empty()
+        && engine_map.get(&key).is_some_and(|s| {
+            !s.server_pids.is_empty() && !s.server_pids.iter().any(|p| d.server_pids.contains(p))
+        })
+    {
+        engine_map.remove(&key);
+        discovered_keys.remove(&d.endpoint);
+    }
+    if let Some(key) = &d.api_key {
+        discovered_keys.insert(d.endpoint.clone(), key.clone());
+    }
+    let state = engine_map.entry(key).or_insert_with(|| {
+        let adapter = create_adapter(
+            d.engine_type.clone(),
+            d.endpoint.clone(),
+            client.clone(),
+            d.served_model.clone(),
+            // The key is assigned by the reconcile pass below,
+            // which every engine goes through — including one
+            // that appears before its key is discoverable.
+            None,
+        );
+        tracing::info!(
+            "Detected engine: {} at {} (model={:?})",
+            d.engine_type,
+            d.endpoint,
+            d.served_model,
+        );
+        let mut state = EngineState::new(adapter, d.deployment_mode.clone());
+        state.container_id = d.container_id.clone();
+        state.model_hint = d.served_model.clone();
+        state
+    });
+    // Refresh the PID set every detection tick — engines
+    // restart and fork workers over their lifetime.
+    state.pids = d.pids.clone();
+    if !d.server_pids.is_empty() {
+        state.server_pids.clone_from(&d.server_pids);
+    }
+    // Detection vouches for this row's *type* on this tick:
+    // it saw the process or container, not just the port.
+    state.last_detected = Some(Instant::now());
+    state
+}
+
 /// Runs the engine detection and metrics collection loop.
 ///
 /// This function is spawned as a background tokio task. It:
@@ -1347,43 +1437,9 @@ pub async fn engine_collector_loop(
                 let detected = detector::detect_engines(&sys, &client, &api_keys).await;
 
                 for d in &detected {
-                    if let Some(key) = &d.api_key {
-                        discovered_keys.insert(d.endpoint.clone(), key.clone());
-                    }
-                }
-
-                // Add newly detected engines
-                for d in &detected {
-                    let key = (d.engine_type.clone(), d.endpoint.clone());
-                    let state = engine_map.entry(key).or_insert_with(|| {
-                        let adapter = create_adapter(
-                            d.engine_type.clone(),
-                            d.endpoint.clone(),
-                            client.clone(),
-                            d.served_model.clone(),
-                            // The key is assigned by the reconcile pass below,
-                            // which every engine goes through — including one
-                            // that appears before its key is discoverable.
-                            None,
-                        );
-                        tracing::info!(
-                            "Detected engine: {} at {} (model={:?})",
-                            d.engine_type,
-                            d.endpoint,
-                            d.served_model,
-                        );
-                        let mut state =
-                            EngineState::new(adapter, d.deployment_mode.clone());
-                        state.container_id = d.container_id.clone();
-                        state.model_hint = d.served_model.clone();
-                        state
-                    });
-                    // Refresh the PID set every detection tick — engines
-                    // restart and fork workers over their lifetime.
-                    state.pids = d.pids.clone();
-                    // Detection vouches for this row's *type* on this tick:
-                    // it saw the process or container, not just the port.
-                    state.last_detected = Some(Instant::now());
+                    let state = register_detection(
+                        &mut engine_map, &mut discovered_keys, d, &client, &override_keys,
+                    );
 
                     if adopt_container(state, d.container_id.as_deref()) {
                         tracing::info!(
@@ -1485,6 +1541,9 @@ pub async fn engine_collector_loop(
                 for key in &keys {
                     if let Some(state) = engine_map.get_mut(key) {
                         snapshots.push(state.poll().await);
+                        if state.needs_detection && state.last_detected.is_some() {
+                            detection_interval.reset_immediately();
+                        }
                     }
                 }
 
@@ -1814,6 +1873,56 @@ mod tests {
         assert!(s.should_fetch_model());
     }
 
+    #[tokio::test]
+    async fn manual_vllm_refreshes_model_once_per_reset_or_recovery() {
+        let launch = Arc::new(std::sync::Mutex::new(("first", 0)));
+        let served = launch.clone();
+        let server = test_server::TestServer::start(move |r| {
+            let (model, tokens) = *served.lock().unwrap();
+            match r.path.as_str() {
+                "/health" if model == "down" => (503, String::new()),
+                "/health" => (200, String::new()),
+                "/metrics" => (200, format!("vllm:generation_tokens_total {tokens}\n")),
+                "/v1/models" => (200, format!(r#"{{"data":[{{"id":"{model}"}}]}}"#)),
+                _ => (404, String::new()),
+            }
+        })
+        .await;
+        let adapter = create_adapter(
+            EngineType::Vllm,
+            server.url.clone(),
+            reqwest::Client::new(),
+            None,
+            None,
+        );
+        let mut state = EngineState::new(adapter, DeploymentMode::Native);
+        for sample in [("first", 0), ("first", 20), ("second", 0), ("second", 1)] {
+            *launch.lock().unwrap() = sample;
+            let snapshot = state.poll().await;
+            assert_eq!(
+                snapshot.metrics.unwrap().total_generation_tokens,
+                Some(sample.1)
+            );
+            assert_eq!(snapshot.model.unwrap().name, sample.0);
+            assert_eq!(state.needs_detection, sample == ("second", 0));
+        }
+        // The next launch has already overtaken the old counters. Only
+        // one failed health probe separates the two, inside the grace period.
+        *launch.lock().unwrap() = ("down", 1);
+        assert_eq!(state.poll().await.model.unwrap().name, "second");
+        *launch.lock().unwrap() = ("third", 10);
+        assert_eq!(state.poll().await.model.unwrap().name, "third");
+        assert!(state.needs_detection);
+        assert_eq!(state.poll().await.model.unwrap().name, "third");
+        assert!(!state.needs_detection);
+        let asks = server
+            .requests()
+            .iter()
+            .filter(|r| r.path == "/v1/models")
+            .count();
+        assert_eq!(asks, 3);
+    }
+
     #[test]
     fn successful_probe_keeps_model_cache() {
         let mut s = state();
@@ -1921,6 +2030,14 @@ mod tests {
         assert_eq!(snapshot.model.map(|m| m.name).as_deref(), Some("a/b"));
         assert_eq!(snapshot.model_metadata_error, None);
         assert_eq!(asks(), 1, "asked the first tick it runs");
+
+        // A relaunch can pass through Loading without a failed health check.
+        *health.lock().unwrap() = EngineStatus::Loading;
+        assert!(s.poll().await.model.is_none());
+        assert_eq!(asks(), 1);
+        *health.lock().unwrap() = EngineStatus::Running;
+        s.poll().await;
+        assert_eq!(asks(), 2);
     }
 
     #[test]

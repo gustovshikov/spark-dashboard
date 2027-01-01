@@ -88,6 +88,10 @@ impl EngineAdapter for VllmAdapter {
         self.model.resolve(&self.http).await
     }
 
+    async fn counters_reset(&self) -> bool {
+        self.warmup.lock().await.counters_reset
+    }
+
     async fn get_metrics(&self) -> Option<EngineMetrics> {
         let body = self
             .http
