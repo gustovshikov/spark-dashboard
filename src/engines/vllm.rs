@@ -23,6 +23,7 @@ pub struct VllmAdapter {
     /// The endpoint, and the bearer token of an auth-gated deployment
     /// (vLLM `--api-key`), applied to every engine request.
     http: EngineHttp,
+    last_scrape_warning: Mutex<Option<Instant>>,
     /// Model identity: `/v1/models`, the command-line hint, HF enrichment.
     model: ModelResolver,
     /// Generation tokens/s and its running average, from the
@@ -41,6 +42,20 @@ pub struct VllmAdapter {
 }
 
 impl VllmAdapter {
+    // Never log reqwest errors, endpoints or response text: they can contain secrets.
+    async fn scrape_failed(
+        &self,
+        reason: &'static str,
+        status: Option<u16>,
+    ) -> Option<EngineMetrics> {
+        let mut last = self.last_scrape_warning.lock().await;
+        if last.is_none_or(|at| at.elapsed().as_secs() >= 60) {
+            *last = Some(Instant::now());
+            tracing::warn!(reason, status, "vLLM metrics scrape failed");
+        }
+        None
+    }
+
     pub fn new(
         client: reqwest::Client,
         endpoint: String,
@@ -49,6 +64,7 @@ impl VllmAdapter {
     ) -> Self {
         Self {
             http: EngineHttp::new(client, endpoint, api_key),
+            last_scrape_warning: Mutex::default(),
             model: ModelResolver::new(served_model),
             gen_rate: Mutex::default(),
             prompt_rate: Mutex::default(),
@@ -93,18 +109,23 @@ impl EngineAdapter for VllmAdapter {
     }
 
     async fn get_metrics(&self) -> Option<EngineMetrics> {
-        let body = self
-            .http
-            .get("/metrics")
-            .send()
-            .await
-            .ok()
-            .filter(|response| response.status().is_success())?
-            .text()
-            .await
-            .ok()?;
-
-        let raw = parse_prometheus_text(&body)?;
+        let response = match self.http.get("/metrics").send().await {
+            Ok(response) => response,
+            Err(e) if e.is_timeout() => return self.scrape_failed("timeout", None).await,
+            Err(_) => return self.scrape_failed("request", None).await,
+        };
+        let status = response.status();
+        if !status.is_success() {
+            return self
+                .scrape_failed("HTTP status", Some(status.as_u16()))
+                .await;
+        }
+        let Ok(body) = response.text().await else {
+            return self.scrape_failed("response body", None).await;
+        };
+        let Some(raw) = parse_prometheus_text(&body) else {
+            return self.scrape_failed("parse", None).await;
+        };
 
         // Run the parsed metrics through the warmup tracker. While warming, the
         // tracker hands back gauges and counters as-is so pass-through fields
@@ -879,24 +900,57 @@ vllm:generation_tokens_total 150.0
     #[tokio::test]
     async fn failed_scrape_does_not_change_the_last_valid_counters() {
         use super::super::test_server::TestServer;
+        use std::io::{Read, Seek};
         use std::sync::atomic::{AtomicUsize, Ordering};
 
+        let mut log = tempfile::tempfile().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(log.try_clone().unwrap())
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
         let poll = AtomicUsize::new(0);
         let server = TestServer::start(move |_| {
-            let replies = [(200, 100), (200, 150), (503, 0), (200, 120)];
+            let replies = [(200, 100), (200, 150), (503, 0), (503, 0), (200, 120)];
             let (status, tokens) = replies[poll.fetch_add(1, Ordering::SeqCst)];
             (status, format!("vllm:generation_tokens_total {tokens}\n"))
         })
         .await;
-        let adapter = VllmAdapter::new(reqwest::Client::new(), server.url, None, None);
+        let adapter = VllmAdapter::new(
+            reqwest::Client::new(),
+            server.url.clone(),
+            None,
+            Some("test-credential".into()),
+        );
         for expected in [100, 150] {
             let metrics = adapter.get_metrics().await.unwrap();
             assert_eq!(metrics.total_generation_tokens, Some(expected));
             assert!(!adapter.counters_reset().await);
         }
         // Even a parseable error body must not cause or hide a restart.
-        assert!(adapter.get_metrics().await.is_none());
-        assert!(!adapter.counters_reset().await);
+        for _ in 0..2 {
+            assert!(adapter.get_metrics().await.is_none());
+            assert!(!adapter.counters_reset().await);
+        }
+        assert_eq!(server.requests().len(), 4);
+        assert_eq!(
+            server.requests()[2].authorization.as_deref(),
+            Some("Bearer test-credential")
+        );
+        log.rewind().unwrap();
+        let mut output = String::new();
+        log.read_to_string(&mut output).unwrap();
+        assert_eq!(output.matches("vLLM metrics scrape failed").count(), 1);
+        assert!(output.contains("503"));
+        for private in [
+            &server.url[..],
+            "vllm:generation_tokens_total",
+            "test-credential",
+        ] {
+            assert!(!output.contains(private));
+        }
+
         let restarted = adapter.get_metrics().await.unwrap();
         assert_eq!(restarted.total_generation_tokens, Some(120));
         assert!(adapter.counters_reset().await);
