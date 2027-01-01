@@ -418,6 +418,7 @@ struct ExportWindow {
 }
 
 struct TokenSample {
+    launch_generation: u64,
     ms: u64,
     generated: Option<u64>,
     prompt: Option<u64>,
@@ -425,7 +426,7 @@ struct TokenSample {
 
 impl TokenSample {
     fn push_rates(&self, old: &Self, fields: &mut Map<String, Value>) {
-        if old.ms == 0 || self.ms <= old.ms {
+        if self.launch_generation != old.launch_generation || old.ms == 0 || self.ms <= old.ms {
             return;
         }
         let counters = [
@@ -483,6 +484,7 @@ fn build_samples(
                 engine.model.as_ref().map(|m| m.name.clone()),
             );
             let sample = TokenSample {
+                launch_generation: engine.launch_generation,
                 ms: engine.sampled_at_ms,
                 generated: metrics.total_generation_tokens,
                 prompt: metrics.total_prompt_tokens,
@@ -1586,6 +1588,7 @@ mod tests {
     fn engine_with(active: Option<u64>, queued: Option<u64>) -> EngineSnapshot {
         EngineSnapshot {
             sampled_at_ms: 0,
+            launch_generation: 0,
             api_key_source: None,
             metric_groups: crate::engines::MetricGroup::all(),
             engine_type: EngineType::Vllm,
@@ -2626,6 +2629,42 @@ mod tests {
                     "first, duplicate or reset"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn export_window_skips_a_same_model_restart_between_host_ticks() {
+        let mut window = ExportWindow::default();
+        let mut export = |ms, generation, total| {
+            let mut engine = engine_with(Some(1), Some(0));
+            engine.model = Some(ModelInfo::named("same"));
+            engine.sampled_at_ms = ms;
+            let metrics = engine.metrics.as_mut().unwrap();
+            metrics.total_generation_tokens = Some(total);
+            metrics.total_prompt_tokens = Some(total);
+            let mut wire = serde_json::to_value(engine).unwrap();
+            wire["launch_generation"] = json!(generation);
+            let snap = snapshot(|s| s.engines.push(serde_json::from_value(wire).unwrap()));
+            let events = build_samples(
+                &snap,
+                "host",
+                "main",
+                MetricMode::Metrics,
+                Some(&mut window),
+            );
+            events[0]["fields"].clone()
+        };
+        export(1000, 1, 100);
+        // The collector saw a reset, but the new launch has already overtaken both totals.
+        let restarted = export(6000, 2, 150);
+        assert!(restarted.get("launch_generation").is_none());
+        let next = export(11000, 2, 160);
+        for key in [
+            "metric_name:window_tokens_per_sec",
+            "metric_name:window_prompt_tokens_per_sec",
+        ] {
+            assert!(restarted.get(key).is_none(), "cross-launch rate: {key}");
+            assert_eq!(next[key], 2);
         }
     }
 

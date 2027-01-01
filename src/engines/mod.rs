@@ -23,6 +23,7 @@ pub use keys::SharedEngineKeys;
 
 use async_trait::async_trait;
 use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
@@ -524,6 +525,9 @@ pub struct EngineSnapshot {
     /// Zero for older snapshots with no sample clock.
     #[serde(default)]
     pub sampled_at_ms: u64,
+    /// Process-local counter continuity marker. Zero for older snapshots.
+    #[serde(default)]
+    pub launch_generation: u64,
     pub engine_type: EngineType,
     pub endpoint: String,
     pub status: EngineStatus,
@@ -693,7 +697,14 @@ pub enum ApiKeySource {
     Discovered,
 }
 
+// State replacement (e.g. a new server PID) must also break an export window.
+fn next_launch_generation() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 pub struct EngineState {
+    launch_generation: u64,
     pub adapter: Box<dyn EngineAdapter>,
     /// The bearer token the current adapter authenticates with. Internal only —
     /// never serialized; the *source* is what travels to the UI.
@@ -754,6 +765,7 @@ pub struct EngineState {
 impl EngineState {
     pub fn new(adapter: Box<dyn EngineAdapter>, deployment_mode: DeploymentMode) -> Self {
         Self {
+            launch_generation: next_launch_generation(),
             adapter,
             api_key: None,
             api_key_source: None,
@@ -902,6 +914,7 @@ impl EngineState {
             .map(|m| m.reported_only(&metric_groups));
         EngineSnapshot {
             sampled_at_ms: 0,
+            launch_generation: self.launch_generation,
             engine_type: self.adapter.engine_type(),
             endpoint: self.adapter.endpoint().to_string(),
             status,
@@ -975,6 +988,10 @@ impl EngineState {
             if running && fetched.is_none() {
                 fetched = Some(self.adapter.get_model_info().await);
             }
+        }
+        // The host may skip this tick and see only higher totals on the next one.
+        if self.needs_detection {
+            self.launch_generation = next_launch_generation();
         }
         if let Some(resolution) = fetched {
             self.cache_model(resolution);
@@ -1873,6 +1890,22 @@ mod tests {
         assert!(s.should_fetch_model());
     }
 
+    #[test]
+    fn replacement_state_at_the_same_endpoint_gets_a_new_launch_generation() {
+        // Detection replaces EngineState on disjoint server PIDs. The PIDs
+        // themselves are not serialized, so the generation must survive instead.
+        let snapshot = |pid| {
+            let mut s = state();
+            s.server_pids = vec![pid];
+            s.pids = vec![pid];
+            serde_json_value(&s.snapshot(EngineStatus::Running, Some(model("same")), None))
+        };
+        let first = snapshot(10);
+        let second = snapshot(20);
+        assert_eq!(first["endpoint"], second["endpoint"]);
+        assert_ne!(first["launch_generation"], second["launch_generation"]);
+    }
+
     #[tokio::test]
     async fn manual_vllm_refreshes_model_once_per_reset_or_recovery() {
         let launch = Arc::new(std::sync::Mutex::new(("first", 0)));
@@ -1896,6 +1929,7 @@ mod tests {
             None,
         );
         let mut state = EngineState::new(adapter, DeploymentMode::Native);
+        let mut generation = state.launch_generation;
         for sample in [("first", 0), ("first", 20), ("second", 0), ("second", 1)] {
             *launch.lock().unwrap() = sample;
             let snapshot = state.poll().await;
@@ -1905,15 +1939,24 @@ mod tests {
             );
             assert_eq!(snapshot.model.unwrap().name, sample.0);
             assert_eq!(state.needs_detection, sample == ("second", 0));
+            assert_eq!(
+                snapshot.launch_generation != generation,
+                state.needs_detection
+            );
+            generation = snapshot.launch_generation;
         }
         // The next launch has already overtaken the old counters. Only
         // one failed health probe separates the two, inside the grace period.
         *launch.lock().unwrap() = ("down", 1);
         assert_eq!(state.poll().await.model.unwrap().name, "second");
         *launch.lock().unwrap() = ("third", 10);
-        assert_eq!(state.poll().await.model.unwrap().name, "third");
+        let recovered = state.poll().await;
+        assert_eq!(recovered.model.unwrap().name, "third");
+        assert_ne!(recovered.launch_generation, generation);
         assert!(state.needs_detection);
-        assert_eq!(state.poll().await.model.unwrap().name, "third");
+        let next = state.poll().await;
+        assert_eq!(next.model.unwrap().name, "third");
+        assert_eq!(next.launch_generation, recovered.launch_generation);
         assert!(!state.needs_detection);
         let asks = server
             .requests()
@@ -2584,6 +2627,7 @@ mod tests {
                     "endpoint",
                     "engine_type",
                     "gpu_indexes",
+                    "launch_generation",
                     "loaded_models",
                     "metric_groups",
                     "metrics",
@@ -2599,6 +2643,8 @@ mod tests {
                 "{engine_type}"
             );
             assert_eq!(json["sampled_at_ms"], 0, "no poll yet for {engine_type}");
+            assert_eq!(json["launch_generation"], state.launch_generation);
+            assert_ne!(state.launch_generation, 0);
             assert_eq!(
                 json["loaded_models"],
                 serde_json::Value::Null,

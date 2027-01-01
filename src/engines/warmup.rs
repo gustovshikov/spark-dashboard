@@ -108,6 +108,12 @@ impl WarmupTracker {
         self.counters_reset = parsed.counters.iter().any(|(key, current)| {
             self.last_counters
                 .get(key)
+                // A partial scrape can omit a counter. Fall back to the frozen
+                // baseline rather than retaining every key ever observed.
+                .or_else(|| match &self.state {
+                    WarmupState::Active { baseline } => baseline.counters.get(key),
+                    WarmupState::Warming { .. } => None,
+                })
                 .is_some_and(|last| current < last)
         });
         self.last_counters.clone_from(&parsed.counters);
@@ -451,6 +457,21 @@ mod tests {
             WarmupState::Warming { initial_total } => assert_eq!(*initial_total, Some(1)),
             _ => panic!("should be warming again"),
         }
+    }
+
+    #[test]
+    fn restart_below_baseline_after_missing_counter_restarts_warmup() {
+        let mut t = WarmupTracker::new(0, TRIGGER_COUNT_KEY);
+        let scrape = |tokens| metrics(&[(TRIGGER_COUNT_KEY, 1.0), ("tokens", tokens)], &[], &[]);
+        assert!(t.observe(&scrape(100.0)).just_transitioned);
+        assert_eq!(t.observe(&scrape(150.0)).adjusted.counters["tokens"], 50.0);
+        let missing = metrics(&[(TRIGGER_COUNT_KEY, 1.0)], &[], &[]);
+        assert!(!t.observe(&missing).warming_up);
+        assert!(!t.counters_reset);
+        assert!(t.observe(&scrape(5.0)).warming_up);
+        assert!(t.counters_reset);
+        assert!(t.observe(&scrape(10.0)).just_transitioned);
+        assert_eq!(t.observe(&scrape(13.0)).adjusted.counters["tokens"], 3.0);
     }
 
     #[test]
