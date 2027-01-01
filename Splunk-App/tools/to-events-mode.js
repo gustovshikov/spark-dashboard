@@ -147,12 +147,12 @@ function rewrite(id, source) {
       );
 
     case 'ds_sv_feed':
-      // "is anything arriving" over the last 3 minutes — count of samples that
-      // carry the engine's decode-rate field, which is what the metric counted.
+      // A selected engine can be reporting during warmup without a decode rate.
+      // The filters exclude host-only samples and connectivity heartbeats.
       // The dropdown tokens arrive as `$engine$`/`$model$` from the inputs.
       return (
         `| search index=${EVENTS_INDEX} sourcetype=${SOURCETYPE} inference_engine=$engine$ model=$model$ earliest=-3m` +
-        ' | stats count(tokens_per_sec) AS c' +
+        ' | stats count AS c' +
         ' | eval status=if(c>0,"live","down")'
       );
 
