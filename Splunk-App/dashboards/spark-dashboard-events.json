@@ -1447,6 +1447,7 @@
       },
       "showLastUpdated": false,
       "showProgressBar": false,
+      "title": "GPU events (NVIDIA NVML, last hour)",
       "type": "splunk.table"
     },
     "viz_1ppLNyAi": {
@@ -1608,7 +1609,7 @@
     "ds_events": {
       "name": "GPU events (1h)",
       "options": {
-        "query": "| search index=ai-perf-events sourcetype=spark_dashboard_gpu_event earliest=-1h | head 15",
+        "query": "| search index=ai-perf-events sourcetype=spark_dashboard_gpu_event earliest=-1h | head 15 | appendpipe [ stats count | where count=0 | eval detail=\"No GPU events reported in the last hour. Only NVIDIA (NVML) reports throttle events.\" ] | table _time host gpu_index event_type detail",
         "queryParameters": {},
         "refresh": "30s"
       },

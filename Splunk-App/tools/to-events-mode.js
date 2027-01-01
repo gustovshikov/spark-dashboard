@@ -128,10 +128,7 @@ function rewrite(id, source) {
 
     case 'ds_events':
       // GPU events always ride the events index, in either mode.
-      return (
-        `| search index=${EVENTS_INDEX} sourcetype=spark_dashboard_gpu_event earliest=-1h` +
-        ' | head 15'
-      );
+      return query.replace(/\bindex=main\b/, () => `index=${EVENTS_INDEX}`);
 
     case 'ds_input_engines':
       return (

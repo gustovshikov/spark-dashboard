@@ -6,7 +6,7 @@ layout mode, reproducing the original one-screen live monitor as closely as
 possible: NVIDIA dark theme (`#08080a` page, `#76B900` accent, `#111115`
 cards), engine tiles (PREFILL / DECODE / LATENCY / REQUESTS / CACHE & SPEC
 DECODE), six 10-minute trend charts, GPU/CPU/memory/disk/network hardware
-cards with gauges, and a 24 h GPU-events console.
+cards with gauges, and a one-hour GPU-events table.
 
 `ui-map.md` is the panel-by-panel structural map of the original React UI
 (class names, hex values, thresholds, data flow); `ui-screenshot-ds3.png` is
@@ -213,7 +213,7 @@ app's **default** context (`default/data/ui/views/`).
 | fields - last_seen, stale, ref_time
 
 # events console (standalone, other index)
-| search index=main sourcetype=spark_dashboard_gpu_event earliest=-24h | head 15
+| search index=main sourcetype=spark_dashboard_gpu_event earliest=-1h | head 15 | appendpipe [ stats count | where count=0 | eval detail="No GPU events reported in the last hour. Only NVIDIA (NVML) reports throttle events." ] | table _time host gpu_index event_type detail
 ```
 
 Gotchas that were hit and fixed (do not regress):
@@ -298,7 +298,9 @@ node Splunk-App/perf/live-capture.js <label> [seconds=90]   # run while a dashbo
 - Hardware cards: the original renders 4 GPU cards; this instance exports 1
   GPU, so the dashboard shows GPU 0 (the generator is trivially extendable to
   `gpu1`–`gpu3`).
-- GPU-events table shows the raw exported fields (JSON `detail` string), not
-  the original's parsed rendering.
+- The GPU-events table lists the latest 15 events in the last hour. The collector
+  reports changes in NVIDIA NVML throttle reasons, not routine GPU readings.
+  AMD and Intel can show utilization without emitting these events. The empty
+  message is a search result, not an indexed event or a hardware health check.
 - Dark theme via the view's `theme="dark"` + explicit hex colors matching the
   React theme; the Splunk chrome (header/nav) stays light.
