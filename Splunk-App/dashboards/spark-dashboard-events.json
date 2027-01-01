@@ -335,11 +335,10 @@
       },
       "options": {
         "backgroundColor": "#111115",
-        "legendDisplay": "off",
+        "legendDisplay": "bottom",
         "seriesColorsByField": {
           "active": "#76B900",
-          "queued": "#f59e0b",
-          "total": "#3b82f6"
+          "queued": "#f59e0b"
         },
         "xAxisTitleVisibility": "hide",
         "yAxisTitleVisibility": "hide"
@@ -1589,7 +1588,7 @@
       "name": "Chart: requests (10m, chained)",
       "options": {
         "extend": "ds_base_engine",
-        "query": "| fields _time, active, queued, total"
+        "query": "| fields _time, active, queued"
       },
       "type": "ds.chain"
     },
