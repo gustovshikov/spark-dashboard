@@ -599,7 +599,7 @@
       "options": {
         "backgroundColor": "transparent",
         "fontColor": "#a1a1aa",
-        "markdown": "**Lifetime Token Generation** - Sum total of all generated tokens:"
+        "markdown": "**Generated tokens** - Highest counter observed:"
       },
       "showLastUpdated": false,
       "showProgressBar": false,
@@ -629,7 +629,7 @@
       "options": {
         "backgroundColor": "transparent",
         "fontColor": "#e4e4e7",
-        "markdown": "## Qwen3.8-27B-NVFP4   ·   `vLLM · Docker · GPU 0`   ·   1 inference engine"
+        "markdown": "## Inference   ·   Live rates and counts: latest 5 s bucket"
       },
       "showLastUpdated": false,
       "showProgressBar": false,
@@ -1594,7 +1594,7 @@
       "type": "ds.chain"
     },
     "ds_eRZ5qtxj": {
-      "name": "Lifetime Token Generation",
+      "name": "Highest observed generation counter",
       "options": {
         "query": "| search index=ai-perf-events sourcetype=spark_dashboard inference_engine=$engine$ model=$model$ | stats max(total_generation_tokens) as max_token | rename max_token as lifetime_token_gen | table lifetime_token_gen",
         "queryParameters": {
@@ -1616,10 +1616,10 @@
       "type": "ds.search"
     },
     "ds_sv_engine": {
-      "name": "Engine single values (latest rates, 10m averages)",
+      "name": "Engine single values (latest rates and counts, 10m averages)",
       "options": {
         "extend": "ds_base_engine",
-        "query": "| stats latest(prompt_live) AS prompt_live, avg(prompt_avg) AS prompt_avg, avg(prompt_perreq) AS prompt_perreq, avg(prompt_total) AS prompt_total, latest(decode_live) AS decode_live, avg(decode_avg) AS decode_avg, avg(decode_perreq) AS decode_perreq, avg(decode_total) AS decode_total, avg(ttft) AS ttft, avg(e2e_ms) AS e2e, avg(queue) AS queue, avg(tpot) AS tpot, avg(batch) AS batch, avg(active) AS active, avg(queued) AS queued, avg(total) AS total, avg(swapped) AS swapped, avg(preempt) AS preempt, avg(kv) AS kv, avg(prefix_hit) AS prefix_hit, avg(prefix_q) AS prefix_q, avg(tar) AS tar, avg(accepted) AS accepted, avg(draft) AS draft, latest(_time) AS last_seen, max(ref_time) AS ref_time | eval stale=if(isnull(last_seen) OR ref_time-last_seen>120, 1, 0), prompt_live=if(stale=1, 0, prompt_live), prompt_avg=if(stale=1, 0, prompt_avg), prompt_perreq=if(stale=1, 0, prompt_perreq), decode_live=if(stale=1, 0, decode_live), decode_avg=if(stale=1, 0, decode_avg), decode_perreq=if(stale=1, 0, decode_perreq), ttft=if(stale=1, 0, ttft), e2e=if(stale=1, 0, e2e), queue=if(stale=1, 0, queue), tpot=if(stale=1, 0, tpot), batch=if(stale=1, 0, batch), active=if(stale=1, 0, active), queued=if(stale=1, 0, queued), swapped=if(stale=1, 0, swapped), kv=if(stale=1, 0, kv), prefix_hit=if(stale=1, 0, prefix_hit), tar=if(stale=1, 0, tar) | fields - last_seen, stale, ref_time"
+        "query": "| stats latest(prompt_live) AS prompt_live, avg(prompt_avg) AS prompt_avg, avg(prompt_perreq) AS prompt_perreq, latest(prompt_total) AS prompt_total, latest(decode_live) AS decode_live, avg(decode_avg) AS decode_avg, avg(decode_perreq) AS decode_perreq, latest(decode_total) AS decode_total, avg(ttft) AS ttft, avg(e2e_ms) AS e2e, avg(queue) AS queue, avg(tpot) AS tpot, avg(batch) AS batch, latest(active) AS active, latest(queued) AS queued, latest(total) AS total, latest(swapped) AS swapped, latest(preempt) AS preempt, avg(kv) AS kv, avg(prefix_hit) AS prefix_hit, latest(prefix_q) AS prefix_q, avg(tar) AS tar, latest(accepted) AS accepted, latest(draft) AS draft, latest(_time) AS last_seen, max(ref_time) AS ref_time | eval stale=if(isnull(last_seen) OR ref_time-last_seen>120, 1, 0), prompt_live=if(stale=1, 0, prompt_live), prompt_avg=if(stale=1, 0, prompt_avg), prompt_perreq=if(stale=1, 0, prompt_perreq), decode_live=if(stale=1, 0, decode_live), decode_avg=if(stale=1, 0, decode_avg), decode_perreq=if(stale=1, 0, decode_perreq), ttft=if(stale=1, 0, ttft), e2e=if(stale=1, 0, e2e), queue=if(stale=1, 0, queue), tpot=if(stale=1, 0, tpot), batch=if(stale=1, 0, batch), active=if(stale=1, 0, active), queued=if(stale=1, 0, queued), swapped=if(stale=1, 0, swapped), kv=if(stale=1, 0, kv), prefix_hit=if(stale=1, 0, prefix_hit), tar=if(stale=1, 0, tar) | fields - last_seen, stale, ref_time"
       },
       "type": "ds.chain"
     },
