@@ -240,6 +240,10 @@ impl EngineAdapter for SglangAdapter {
         self.model.resolve(&self.http).await
     }
 
+    async fn counters_reset(&self) -> bool {
+        self.warmup.lock().await.counters_reset
+    }
+
     async fn get_metrics(&self) -> Option<EngineMetrics> {
         let resp = self.http.get("/metrics").send().await.ok()?;
         let status = resp.status();
@@ -387,10 +391,8 @@ fn engine_metrics(
     // token. The same pass-through lifetime display the vLLM adapter
     // derives from the same quantity; read from `raw` so it does not drop
     // to zero at the warmup baseline.
-    let total_requests = raw
-        .counters
-        .get("sglang_time_to_first_token_seconds_count")
-        .map(|&v| v as u64);
+    let lifetime = |name: &str| raw.counters.get(name).map(|&v| v as u64);
+    let total_requests = lifetime("sglang_time_to_first_token_seconds_count");
 
     // Per-request prefill throughput: prompt tokens per second of TTFT.
     // Same shape as the vLLM adapter's approximation.
@@ -511,8 +513,8 @@ fn engine_metrics(
         queue_time_ms: if blank { None } else { queue_time_ms },
         inter_token_latency_ms: if blank { None } else { inter_token_latency_ms },
         preemptions_total: None,
-        total_prompt_tokens: counter("sglang_prompt_tokens_total").map(|v| v as u64),
-        total_generation_tokens: counter("sglang_generation_tokens_total").map(|v| v as u64),
+        total_prompt_tokens: lifetime("sglang_prompt_tokens_total"),
+        total_generation_tokens: lifetime("sglang_generation_tokens_total"),
         prefix_cache_queries_total,
         avg_batch_size: None,
         ttft_percentiles: if blank { None } else { ttft_percentiles },
@@ -1015,6 +1017,8 @@ sglang:time_to_first_token_seconds_bucket{le=\"+Inf\",role=\"decode\"} 4
              sglang:time_to_first_token_seconds_count{{is_streaming=\"true\"}} {requests}\n\
              # TYPE sglang:generation_tokens_total counter\n\
              sglang:generation_tokens_total{{is_streaming=\"true\"}} {tokens}\n\
+             # TYPE sglang:prompt_tokens_total counter\n\
+             sglang:prompt_tokens_total{{is_streaming=\"true\"}} {requests}\n\
              # TYPE sglang:num_running_reqs gauge\n\
              sglang:num_running_reqs{{tp_rank=\"0\"}} 1.0\n",
             sum = requests as f64 * 0.1,
@@ -1039,6 +1043,9 @@ sglang:time_to_first_token_seconds_bucket{le=\"+Inf\",role=\"decode\"} 4
                 return (404, String::new());
             }
             let n = served.fetch_add(1, Ordering::SeqCst);
+            if n == 3 {
+                return (200, growing_scrape(1, 10));
+            }
             (200, growing_scrape(5 + n, 1000 + 100 * n))
         })
         .await;
@@ -1055,6 +1062,8 @@ sglang:time_to_first_token_seconds_bucket{le=\"+Inf\",role=\"decode\"} 4
         let second = adapter.get_metrics().await.expect("metrics");
         assert!(!second.warming_up, "warmup ends after one request");
         assert_eq!(second.total_requests, Some(6));
+        assert_eq!(second.total_generation_tokens, Some(1100));
+        assert_eq!(second.total_prompt_tokens, Some(6));
 
         // Steady state: the delta-derived figures fill in.
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -1063,6 +1072,10 @@ sglang:time_to_first_token_seconds_bucket{le=\"+Inf\",role=\"decode\"} 4
         assert_eq!(third.total_requests, Some(7));
         assert!(third.tokens_per_sec.is_some_and(|tps| tps > 0.0));
         assert!(third.ttft_ms.is_some_and(|ms| ms > 0.0));
+        assert!(!adapter.counters_reset().await);
+        let restarted = adapter.get_metrics().await.unwrap();
+        assert_eq!(restarted.total_generation_tokens, Some(10));
+        assert!(adapter.counters_reset().await);
     }
 
     /// SGLang's model identity goes through the resolver vLLM uses, so an

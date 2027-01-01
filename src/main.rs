@@ -20,6 +20,7 @@ use engines::{ApiKeyResolver, EngineOverride, EngineType};
 use std::process::ExitCode;
 use std::sync::Arc;
 use tokio::sync::{broadcast, Mutex, RwLock};
+use tokio::task::JoinHandle;
 
 /// Default directory for mutable state.
 ///
@@ -97,7 +98,13 @@ struct RunArgs {
     bind: String,
 
     /// Metrics polling interval in milliseconds
-    #[arg(long, env = "SPARK_DASHBOARD_POLL_INTERVAL", default_value_t = 1000)]
+    #[arg(
+        long,
+        env = "SPARK_DASHBOARD_POLL_INTERVAL",
+        default_value_t = 1000,
+        // tokio::time::interval panics on a zero period.
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
     poll_interval: u64,
 
     /// Directory holding mutable state, currently the dashboard configuration
@@ -396,7 +403,7 @@ async fn run_server_inner(args: RunArgs) -> Result<(), Box<dyn std::error::Error
 
     // Spawn engine collector loop as separate tokio task (Research Pitfall 7:
     // separate task so slow engine API calls don't block hardware metrics)
-    tokio::spawn(engines::engine_collector_loop(
+    let engine_task = tokio::spawn(engines::engine_collector_loop(
         engine_state.clone(),
         overrides,
         api_keys,
@@ -416,7 +423,7 @@ async fn run_server_inner(args: RunArgs) -> Result<(), Box<dyn std::error::Error
         Arc::new(RwLock::new(gpus::load_disabled(&gpu_monitor_path).await));
     let gpu_inventory: gpus::SharedGpuInventory =
         Arc::new(RwLock::new(gpus::GpuInventory::default()));
-    tokio::spawn(metrics::metrics_collector(
+    let metrics_task = tokio::spawn(metrics::metrics_collector(
         tx.clone(),
         args.poll_interval,
         args.gpu_index,
@@ -484,7 +491,7 @@ async fn run_server_inner(args: RunArgs) -> Result<(), Box<dyn std::error::Error
         Arc::new(Mutex::new(hec::ExportStatus::disabled()));
     let hec_rx = tx.subscribe();
     let hostname = sysinfo::System::host_name().unwrap_or_else(|| "unknown".to_string());
-    tokio::spawn(hec::run_exporter(
+    let hec_task = tokio::spawn(hec::run_exporter(
         hec_rx,
         hec_config.clone(),
         hec_path.clone(),
@@ -574,9 +581,36 @@ async fn run_server_inner(args: RunArgs) -> Result<(), Box<dyn std::error::Error
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     tracing::info!("Spark Dashboard running at http://{}", addr);
 
-    axum::serve(listener, app).await?;
+    supervise(
+        axum::serve(listener, app),
+        engine_task,
+        metrics_task,
+        hec_task,
+    )
+    .await
+}
 
-    Ok(())
+async fn supervise(
+    server: impl std::future::IntoFuture<Output = std::io::Result<()>>,
+    engine_task: JoinHandle<()>,
+    metrics_task: JoinHandle<()>,
+    hec_task: JoinHandle<()>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // Don't leave /healthz green while /ws goes silent or serves stale data.
+    // Exit non-zero so the service manager can restart the dashboard.
+    let (task, result) = tokio::select! {
+        served = server => return Ok(served?),
+        result = engine_task => ("engine collector", result),
+        result = metrics_task => ("metrics collector", result),
+        // The exporter returns normally when the broadcast closes. In that
+        // case disable this branch and keep waiting for the server/collectors.
+        Err(err) = hec_task => ("HEC exporter", Err(err)),
+    };
+    let reason = match result {
+        Ok(()) => "returned".to_string(),
+        Err(err) => err.to_string(),
+    };
+    Err(format!("{task} task ended ({reason}), exiting").into())
 }
 
 /// Map a `--engine` value to an engine type. Case-insensitive, and tolerant of
@@ -743,6 +777,83 @@ mod tests {
                 (EngineType::LlamaCpp, "http://127.0.0.1:8081".to_string()),
             ]
         );
+    }
+
+    async fn supervision_error(
+        engine: JoinHandle<()>,
+        metrics: JoinHandle<()>,
+        hec: JoinHandle<()>,
+    ) -> String {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            supervise(std::future::pending(), engine, metrics, hec),
+        )
+        .await
+        .expect("a dead task must stop the server")
+        .unwrap_err()
+        .to_string()
+    }
+
+    fn idle_task() -> JoinHandle<()> {
+        tokio::spawn(std::future::pending())
+    }
+
+    #[tokio::test]
+    async fn supervision_reports_collector_return_and_panic() {
+        let err = supervision_error(tokio::spawn(async {}), idle_task(), idle_task()).await;
+        assert!(
+            err.contains("engine collector") && err.contains("returned"),
+            "{err}"
+        );
+
+        let metrics = tokio::spawn(async { panic!("collector fault") });
+        let err = supervision_error(idle_task(), metrics, idle_task()).await;
+        assert!(
+            err.contains("metrics collector") && err.contains("panicked"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn supervision_reports_hec_panic() {
+        let hec = tokio::spawn(async { panic!("exporter fault") });
+        let err = supervision_error(idle_task(), idle_task(), hec).await;
+        assert!(
+            err.contains("HEC exporter") && err.contains("panicked"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn supervision_allows_clean_hec_shutdown() {
+        let (done, closed) = tokio::sync::oneshot::channel();
+        let hec = tokio::spawn(async move { done.send(()).unwrap() });
+        let server = async {
+            closed.await.unwrap();
+            tokio::task::yield_now().await;
+            Ok(())
+        };
+        supervise(server, idle_task(), idle_task(), hec)
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn poll_interval_rejects_zero_flag() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let err = Cli::try_parse_from(["spark-dashboard", "--poll-interval", "0"])
+            .expect_err("zero poll interval must not reach the collector");
+        assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+        assert_eq!(parse(&["--poll-interval", "1"]).poll_interval, 1);
+    }
+
+    #[test]
+    fn poll_interval_rejects_zero_env_unless_overridden() {
+        with_env_vars(&[("SPARK_DASHBOARD_POLL_INTERVAL", "0")], || {
+            let err = Cli::try_parse_from(["spark-dashboard"]).expect_err("zero must fail");
+            assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+            assert_eq!(parse(&["--poll-interval", "250"]).poll_interval, 250);
+        });
     }
 
     #[test]

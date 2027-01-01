@@ -3,7 +3,7 @@
 //! Subscribes to the same metrics broadcast channel as the local WebSocket UI
 //! and POSTs each active snapshot to a HEC endpoint as one event per
 //! reporting engine (plus any queued backlog and buffered GPU events). Design
-//! decisions live in `docs/adr/0001-splunk-hec-export.md`; the load-bearing
+//! decisions live in `docs/adr/0005-splunk-hec-export.md`; the load-bearing
 //! ones:
 //!
 //! - The UI broadcast is never paused or throttled for the exporter; a lagging
@@ -13,12 +13,8 @@
 //!   outage is a hole in the index by design. GPU events are the exception —
 //!   they are the page-worthy data and are buffered (bounded), flushed on
 //!   recovery.
-//! - Idle hosts export nothing: the silent gap in the index is the record of
-//!   idleness. GPU events and engine model events are never idle-gated; model
-//!   events fire only on first detection or model change.
-//! - Idle hosts export nothing: the silent gap in the index is the record of
-//!   idleness. The exception is the liveness probe, which doubles as a
-//!   connection heartbeat — in every state it POSTs a
+//! - Idle hosts skip samples unless SPARK_DASHBOARD_HEC_INCLUDE_IDLE=1.
+//!   The liveness probe doubles as a connection heartbeat — it POSTs a
 //!   `spark_dashboard.connectivity.test` marker every probe interval, so a
 //!   healthy endpoint always has recent connectivity data.
 //! - GPU events and engine model events are never idle-gated; model events
@@ -41,7 +37,7 @@ use crate::engines::{EngineMetrics, EngineSnapshot, EngineType};
 use crate::metrics::{gpu::GpuEvent, MetricsSnapshot};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::net::ToSocketAddrs;
 use std::path::Path;
 use std::sync::Arc;
@@ -410,6 +406,62 @@ pub fn build_metric_events(
     index: &str,
     mode: MetricMode,
 ) -> Vec<Value> {
+    build_samples(snapshot, host, index, mode, None)
+}
+
+// Only the HEC stream has a previous export tick. Do not retain snapshots
+// (they may contain request data) or change the stateless local sinks.
+#[derive(Default)]
+struct ExportWindow {
+    precise: bool,
+    last: HashMap<(EngineType, String, Option<String>), TokenSample>,
+}
+
+struct TokenSample {
+    launch_generation: u64,
+    ms: u64,
+    generated: Option<u64>,
+    prompt: Option<u64>,
+}
+
+impl TokenSample {
+    fn push_rates(&self, old: &Self, fields: &mut Map<String, Value>) {
+        if self.launch_generation != old.launch_generation || old.ms == 0 || self.ms <= old.ms {
+            return;
+        }
+        let counters = [
+            ("window_tokens_per_sec", self.generated.zip(old.generated)),
+            ("window_prompt_tokens_per_sec", self.prompt.zip(old.prompt)),
+        ];
+        // A rollback of either counter breaks the whole engine window.
+        if counters
+            .iter()
+            .any(|(_, pair)| pair.is_some_and(|(n, p)| n < p))
+        {
+            return;
+        }
+        for (key, pair) in counters {
+            if let Some((n, p)) = pair {
+                let rate = (n - p) as f64 * 1000.0 / (self.ms - old.ms) as f64;
+                fields.insert(format!("metric_name:{key}"), Value::from(rate));
+            }
+        }
+    }
+}
+
+fn build_samples(
+    snapshot: &MetricsSnapshot,
+    host: &str,
+    index: &str,
+    mode: MetricMode,
+    mut window: Option<&mut ExportWindow>,
+) -> Vec<Value> {
+    let precise = window.as_ref().is_some_and(|w| w.precise);
+    // Only match adjacent snapshots. Missing engines or scrapes break the series.
+    let prior = window
+        .as_mut()
+        .map(|w| std::mem::take(&mut w.last))
+        .unwrap_or_default();
     let host_fields = host_fields(snapshot);
     let mut events = Vec::with_capacity(snapshot.engines.len() + 1);
     for engine in &snapshot.engines {
@@ -425,11 +477,29 @@ pub fn build_metric_events(
             fields.insert("model".to_string(), Value::String(model.name.clone()));
         }
         push_engine_metrics(&mut fields, metrics);
+        if let Some(w) = &mut window {
+            let key = (
+                engine.engine_type.clone(),
+                engine.endpoint.clone(),
+                engine.model.as_ref().map(|m| m.name.clone()),
+            );
+            let sample = TokenSample {
+                launch_generation: engine.launch_generation,
+                ms: engine.sampled_at_ms,
+                generated: metrics.total_generation_tokens,
+                prompt: metrics.total_prompt_tokens,
+            };
+            if let Some(old) = prior.get(&key) {
+                sample.push_rates(old, &mut fields);
+            }
+            w.last.insert(key, sample);
+        }
         events.push(metric_event(
             snapshot.timestamp_ms,
             host,
             index,
             mode,
+            precise,
             fields,
         ));
     }
@@ -439,6 +509,7 @@ pub fn build_metric_events(
             host,
             index,
             mode,
+            precise,
             host_fields,
         ));
     }
@@ -675,6 +746,7 @@ fn metric_event(
     host: &str,
     index: &str,
     mode: MetricMode,
+    precise: bool,
     fields: Map<String, Value>,
 ) -> Value {
     let mut event = json!({
@@ -685,10 +757,17 @@ fn metric_event(
         "index": index,
     });
     let body = event.as_object_mut().expect("json! object");
-    // One pass over the field set: every number leaves this host as an integer.
+    // Preserve sub-token rates on the new fields without changing legacy fields.
     let fields: Map<String, Value> = fields
         .into_iter()
-        .map(|(key, value)| (key, integer_metric_value(value)))
+        .map(|(key, value)| {
+            let number = if precise || key.starts_with("metric_name:window_") {
+                decimal_metric_value(value)
+            } else {
+                integer_metric_value(value)
+            };
+            (key, number)
+        })
         .collect();
     match mode {
         // Splunk's multiple-measurement metrics format: "event" must be the
@@ -713,6 +792,13 @@ fn metric_event(
         }
     }
     event
+}
+
+fn decimal_metric_value(value: Value) -> Value {
+    match value.as_f64() {
+        Some(v) if v.fract() != 0.0 => Value::from((v * 1000.0).round() / 1000.0),
+        _ => integer_metric_value(value),
+    }
 }
 
 /// Export a metric number as an integer, keeping its unit.
@@ -1155,6 +1241,11 @@ pub async fn run_exporter(
 ) {
     let client = hec_client(insecure);
     let mut exporter = Exporter::new(probe_interval);
+    let include_idle = std::env::var("SPARK_DASHBOARD_HEC_INCLUDE_IDLE").as_deref() == Ok("1");
+    let mut window = ExportWindow {
+        precise: std::env::var("SPARK_DASHBOARD_HEC_PRECISE").as_deref() == Ok("1"),
+        ..Default::default()
+    };
 
     loop {
         // The HEC target lives in a shared file that any instance can change;
@@ -1198,16 +1289,21 @@ pub async fn run_exporter(
             },
         };
 
+        if let Tick::Lagged = tick {
+            window.last.clear();
+        }
         if let Tick::Json(json) = tick {
             let target = config.read().await.clone().filter(|t| t.usable());
             let Some(target) = target else {
                 exporter.state = ExportState::Disabled;
                 exporter.last_error = None;
+                window.last.clear();
                 publish(&status, &exporter).await;
                 continue;
             };
 
             let Ok(snapshot) = serde_json::from_str::<MetricsSnapshot>(&json) else {
+                window.last.clear();
                 continue;
             };
 
@@ -1258,7 +1354,8 @@ pub async fn run_exporter(
                 }
             }
 
-            if !is_active(&snapshot) {
+            if !include_idle && !is_active(&snapshot) {
+                window.last.clear();
                 // Idle: the snapshot is dropped before queueing; the gap in
                 // the index is the record of idleness. A host that is idle
                 // and Down stays Down — the outage is the more severe fact.
@@ -1271,6 +1368,7 @@ pub async fn run_exporter(
             }
 
             if exporter.state == ExportState::Down {
+                window.last.clear();
                 // Drop while down: no RAM growth during an outage.
                 exporter.dropped += 1;
                 publish(&status, &exporter).await;
@@ -1278,11 +1376,12 @@ pub async fn run_exporter(
             }
 
             let mut batch: Vec<Value> = exporter.backlog.drain(..).collect();
-            batch.extend(build_metric_events(
+            batch.extend(build_samples(
                 &snapshot,
                 &host,
                 target.sample_index(),
                 target.metrics_mode,
+                Some(&mut window),
             ));
 
             match post_events(&client, &target, &batch).await {
@@ -1488,6 +1587,8 @@ mod tests {
 
     fn engine_with(active: Option<u64>, queued: Option<u64>) -> EngineSnapshot {
         EngineSnapshot {
+            sampled_at_ms: 0,
+            launch_generation: 0,
             api_key_source: None,
             metric_groups: crate::engines::MetricGroup::all(),
             engine_type: EngineType::Vllm,
@@ -2466,6 +2567,118 @@ mod tests {
         .await;
         assert_eq!(st.state, ExportState::Exporting);
         drop(task);
+    }
+
+    #[tokio::test]
+    async fn export_rates_cover_the_whole_sample_window_not_only_the_last_poll() {
+        for (mode, body, prefix) in [
+            (MetricMode::Events, "event", ""),
+            (MetricMode::Metrics, "fields", "metric_name:"),
+        ] {
+            let mock = start_mock(None, 0).await;
+            let mut target = target();
+            target.url = mock.url.clone();
+            target.metrics_mode = mode;
+            let (tx, rx) = broadcast::channel(16);
+            let task = tokio::spawn(run_exporter(
+                rx,
+                Arc::new(RwLock::new(Some(target))),
+                Default::default(),
+                false,
+                Arc::new(Mutex::new(ExportStatus::disabled())),
+                "test-host".into(),
+                Duration::from_secs(60),
+            ));
+            for (ms, generated, prompt) in [
+                (1000, 20, 10),
+                (6000, 381, 11),
+                (6000, 381, 11),
+                (11000, 3, 20),
+            ] {
+                let mut engine = engine_with(Some(1), Some(0));
+                engine.sampled_at_ms = ms;
+                let m = engine.metrics.as_mut().unwrap();
+                m.total_generation_tokens = Some(generated);
+                m.total_prompt_tokens = Some(prompt);
+                m.tokens_per_sec = Some(0.0);
+                let snap = snapshot(|s| s.engines.push(engine));
+                tx.send(serde_json::to_string(&snap).unwrap()).unwrap();
+            }
+            drop(tx);
+            task.await.unwrap();
+            let posted: Vec<Value> = mock
+                .posts
+                .lock()
+                .unwrap()
+                .iter()
+                .flat_map(|post| serde_json::from_str::<Vec<Value>>(post).unwrap())
+                .filter(|event| event["sourcetype"] == METRICS_SOURCTYPE)
+                .map(|event| event[body].clone())
+                .collect();
+            assert_eq!(posted.len(), 4);
+            let key = format!("{prefix}window_tokens_per_sec");
+            assert_eq!(posted[1][&key], 72.2);
+            assert_eq!(
+                posted[1][format!("{prefix}window_prompt_tokens_per_sec")],
+                0.2
+            );
+            assert_eq!(posted[1][format!("{prefix}tokens_per_sec")], 0);
+            for index in [0, 2, 3] {
+                assert!(
+                    posted[index].get(&key).is_none(),
+                    "first, duplicate or reset"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn export_window_skips_a_same_model_restart_between_host_ticks() {
+        let mut window = ExportWindow::default();
+        let mut export = |ms, generation, total| {
+            let mut engine = engine_with(Some(1), Some(0));
+            engine.model = Some(ModelInfo::named("same"));
+            engine.sampled_at_ms = ms;
+            let metrics = engine.metrics.as_mut().unwrap();
+            metrics.total_generation_tokens = Some(total);
+            metrics.total_prompt_tokens = Some(total);
+            let mut wire = serde_json::to_value(engine).unwrap();
+            wire["launch_generation"] = json!(generation);
+            let snap = snapshot(|s| s.engines.push(serde_json::from_value(wire).unwrap()));
+            let events = build_samples(
+                &snap,
+                "host",
+                "main",
+                MetricMode::Metrics,
+                Some(&mut window),
+            );
+            events[0]["fields"].clone()
+        };
+        export(1000, 1, 100);
+        // The collector saw a reset, but the new launch has already overtaken both totals.
+        let restarted = export(6000, 2, 150);
+        assert!(restarted.get("launch_generation").is_none());
+        let next = export(11000, 2, 160);
+        for key in [
+            "metric_name:window_tokens_per_sec",
+            "metric_name:window_prompt_tokens_per_sec",
+        ] {
+            assert!(restarted.get(key).is_none(), "cross-launch rate: {key}");
+            assert_eq!(next[key], 2);
+        }
+    }
+
+    #[test]
+    fn precise_hec_preserves_fractional_samples_without_changing_local_sinks() {
+        let snap = snapshot(|s| s.cpu.aggregate_percent = 12.5);
+        let mut window = ExportWindow {
+            precise: true,
+            ..Default::default()
+        };
+        let events = build_samples(&snap, "host", "main", MetricMode::Events, Some(&mut window));
+        let local = build_metric_events(&snap, "host", "main", MetricMode::Events);
+        assert_eq!(events[0]["event"]["cpu_utilization_pct"], 12.5);
+        assert_eq!(local[0]["event"]["cpu_utilization_pct"], 13);
     }
 
     #[tokio::test]

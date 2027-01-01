@@ -297,6 +297,10 @@ export interface EngineMetrics {
 }
 
 export interface EngineSnapshot {
+  /** Engine scrape start (Unix ms); older collectors may omit it. */
+  sampled_at_ms?: number
+  /** Collector-local generation, changed on engine restart or recovery. */
+  launch_generation?: number
   engine_type: EngineType
   endpoint: string
   status: EngineStatus

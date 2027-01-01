@@ -538,6 +538,8 @@ mod tests {
 
     fn snapshot(endpoint: &str, container_id: Option<&str>) -> EngineSnapshot {
         EngineSnapshot {
+            sampled_at_ms: 0,
+            launch_generation: 0,
             api_key_source: None,
             engine_type: EngineType::Vllm,
             endpoint: endpoint.to_string(),
