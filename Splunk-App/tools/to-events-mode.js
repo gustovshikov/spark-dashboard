@@ -82,8 +82,16 @@ function dimensionFilters(query) {
 function wideAggregate({ span, earliest, pairs, tail, filters = [] }) {
   const terms = [...filters, `earliest=${earliest}`].join(' ');
   const source = `| search index=${EVENTS_INDEX} sourcetype=${SOURCETYPE} ${terms}`;
+  // Events have both readings on the same row. Choose the window before
+  // averaging so old collectors still contribute in a mixed bucket. Zero
+  // is a real reading. The Metrics twin must coalesce after mstats instead.
+  const windows = new Set(pairs.map(([metric]) => metric).filter((m) =>
+    m === 'window_tokens_per_sec' || m === 'window_prompt_tokens_per_sec'));
   const stats = pairs
-    .map(([metric, alias]) => `avg(${flat(metric)}) AS ${alias}`)
+    .filter(([metric]) => !windows.has(metric))
+    .map(([metric, alias]) => windows.has(`window_${metric}`)
+      ? `avg(eval(coalesce(window_${metric},${metric}))) AS ${alias}`
+      : `avg(${flat(metric)}) AS ${alias}`)
     .join(', ');
   return `${source} | bin _time span=${span} | stats ${stats} by _time${tail ? ' ' + tail : ''}`;
 }
