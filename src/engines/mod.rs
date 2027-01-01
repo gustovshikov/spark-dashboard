@@ -520,6 +520,10 @@ pub struct RecentRequest {
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct EngineSnapshot {
+    /// Unix milliseconds at the start of this metrics read, not the later host tick.
+    /// Zero for older snapshots with no sample clock.
+    #[serde(default)]
+    pub sampled_at_ms: u64,
     pub engine_type: EngineType,
     pub endpoint: String,
     pub status: EngineStatus,
@@ -886,6 +890,7 @@ impl EngineState {
             .filter(|_| !metric_groups.is_empty())
             .map(|m| m.reported_only(&metric_groups));
         EngineSnapshot {
+            sampled_at_ms: 0,
             engine_type: self.adapter.engine_type(),
             endpoint: self.adapter.endpoint().to_string(),
             status,
@@ -932,6 +937,10 @@ impl EngineState {
         }
         let model = self.cached_model.clone();
 
+        let sampled_at_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
         let metrics = if success {
             self.adapter.get_metrics().await
         } else {
@@ -959,6 +968,7 @@ impl EngineState {
             recent_requests.extend(log.poll().await);
         }
         let mut snapshot = self.snapshot(status, model, metrics);
+        snapshot.sampled_at_ms = sampled_at_ms;
         snapshot.metrics_disabled = metrics_disabled;
         snapshot.recent_requests = recent_requests;
         snapshot
@@ -1320,6 +1330,8 @@ pub async fn engine_collector_loop(
 
     let mut detection_interval = tokio::time::interval(Duration::from_secs(5));
     let mut poll_interval = tokio::time::interval(Duration::from_secs(1));
+    // Do not replay several missed reads back-to-back after a slow probe.
+    poll_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // What each engine's own launch revealed about its key, kept across ticks:
     // a detection pass that comes back cmd-less (or an engine whose config file
     // is briefly unreadable) must not drop a working key and silently blind the
@@ -1896,6 +1908,7 @@ mod tests {
 
         for _ in 0..2 {
             let snapshot = s.poll().await;
+            assert!(snapshot.sampled_at_ms > 0);
             assert_eq!(snapshot.status, EngineStatus::Loading);
             assert!(snapshot.model.is_none());
             assert_eq!(snapshot.model_metadata_error, None);
@@ -2463,10 +2476,12 @@ mod tests {
                     "model",
                     "model_metadata_error",
                     "recent_requests",
+                    "sampled_at_ms",
                     "status",
                 ],
                 "{engine_type}"
             );
+            assert_eq!(json["sampled_at_ms"], 0, "no poll yet for {engine_type}");
             assert_eq!(
                 json["loaded_models"],
                 serde_json::Value::Null,
