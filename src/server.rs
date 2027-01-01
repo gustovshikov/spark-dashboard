@@ -1,13 +1,14 @@
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, FromRef, Query, State};
-use axum::response::IntoResponse;
+use axum::extract::{DefaultBodyLimit, FromRef, Query, Request, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::Router;
 use rust_embed::Embed;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::broadcast;
-use tower_http::cors::CorsLayer;
 
 use crate::config_store::{ConfigStore, MAX_DOCUMENT_BYTES};
 use crate::engines::endpoints::{self, SharedAdoptedEndpoints};
@@ -92,6 +93,32 @@ impl FromRef<AppState> for broadcast::Sender<String> {
 }
 
 pub fn create_router(state: AppState) -> Router {
+    let options = RouterOptions {
+        export_only: std::env::var("SPARK_DASHBOARD_EXPORT_ONLY").as_deref() == Ok("1"),
+        #[cfg(target_os = "linux")]
+        log_viewer: crate::logs::is_log_viewer_enabled(),
+    };
+    build_router(state, options)
+}
+
+struct RouterOptions {
+    export_only: bool,
+    #[cfg(target_os = "linux")]
+    log_viewer: bool,
+}
+
+fn build_router(state: AppState, options: RouterOptions) -> Router {
+    // An unattended exporter gets an explicit allowlist, never the SPA fallback,
+    // configuration, test endpoints or either WebSocket.
+    if options.export_only {
+        return Router::new()
+            .route("/healthz", get(healthz))
+            .route("/api/export-status", get(get_export_status))
+            .route("/api/version", get(get_version))
+            .with_state(state)
+            .layer(middleware::from_fn(check_origin));
+    }
+
     let api = Router::new()
         .route(
             "/dashboard",
@@ -148,18 +175,58 @@ pub fn create_router(state: AppState) -> Router {
         .route("/healthz", get(healthz))
         .nest("/api", api)
         .fallback(static_handler)
-        .with_state(state)
-        .layer(CorsLayer::permissive());
+        .with_state(state);
 
     // Conditionally register the experimental log viewer endpoint.
     // Gated behind --enable-log-viewer so deployments can opt out of
     // exposing unauthenticated container logs.
     #[cfg(target_os = "linux")]
-    if crate::logs::is_log_viewer_enabled() {
+    if options.log_viewer {
         router = router.route("/ws/logs", get(crate::logs::ws_logs_handler));
     }
 
-    router
+    // Apply last: this also covers the optional log stream. CORS alone would
+    // not prevent a WebSocket upgrade or a simple cross-origin POST.
+    router.layer(middleware::from_fn(check_origin))
+}
+
+async fn check_origin(request: Request, next: Next) -> Response {
+    if !same_origin(request.headers()) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    next.run(request).await
+}
+
+/// TLS can terminate upstream, so compare the browser's HTTP(S) authority
+/// against the preserved Host, never Forwarded or X-Forwarded-Host.
+fn same_origin(headers: &HeaderMap) -> bool {
+    let mut origins = headers.get_all(header::ORIGIN).iter();
+    let Some(origin) = origins.next() else {
+        return true; // Native clients and ordinary same-origin GETs.
+    };
+    let mut hosts = headers.get_all(header::HOST).iter();
+    let Some(host) = hosts.next() else {
+        return false;
+    };
+    if origins.next().is_some() || hosts.next().is_some() {
+        return false;
+    }
+    let (Ok(origin), Ok(host)) = (origin.to_str(), host.to_str()) else {
+        return false;
+    };
+    let Ok(url) = reqwest::Url::parse(origin) else {
+        return false;
+    };
+    // Browsers omit default ports; a proxy may preserve them on Host.
+    let host = match (url.scheme(), url.port()) {
+        ("http", None) => host.strip_suffix(":80").unwrap_or(host),
+        ("https", None) => host.strip_suffix(":443").unwrap_or(host),
+        ("http" | "https", Some(_)) => host,
+        _ => return false,
+    };
+    // Require a serialized origin, not a URL with credentials, path or query.
+    let serialized = url.origin().ascii_serialization();
+    serialized.eq_ignore_ascii_case(origin) && url.authority().eq_ignore_ascii_case(host)
 }
 
 async fn healthz() -> &'static str {
@@ -798,9 +865,25 @@ mod tests {
     use crate::hec::ExportStatus;
     use tokio::sync::{Mutex, RwLock};
 
-    /// Spawns the server over a fresh state directory and returns its address
-    /// alongside the directory guard, which must stay alive for the test.
+    /// The caller keeps the state directory alive for the duration of the test.
     async fn spawn(state_dir: &std::path::Path) -> String {
+        spawn_with(state_dir, create_router).await
+    }
+
+    // Exercise both modes without changing process-wide flags in parallel tests.
+    async fn spawn_with_logs(state_dir: &std::path::Path, export_only: bool) -> String {
+        let options = RouterOptions {
+            export_only,
+            #[cfg(target_os = "linux")]
+            log_viewer: true,
+        };
+        spawn_with(state_dir, |state| build_router(state, options)).await
+    }
+
+    async fn spawn_with(
+        state_dir: &std::path::Path,
+        build: impl FnOnce(AppState) -> Router,
+    ) -> String {
         let (tx, _rx) = broadcast::channel::<String>(16);
         let state = AppState {
             metrics_tx: tx,
@@ -825,7 +908,7 @@ mod tests {
             local_status: Arc::new(std::sync::Mutex::new(sinks::LocalStatus::default())),
             hostname: "test-host".into(),
         };
-        let app = create_router(state);
+        let app = build(state);
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -834,6 +917,163 @@ mod tests {
         });
 
         format!("http://{addr}")
+    }
+
+    #[test]
+    fn browser_origin_must_be_one_http_authority_with_a_matching_port() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::ORIGIN, "https://Spark".parse().unwrap());
+        assert!(!same_origin(&headers));
+        // Browsers omit the scheme's default port from the serialized Origin.
+        headers.insert(header::HOST, "spark:443".parse().unwrap());
+        assert!(same_origin(&headers));
+        headers.insert(header::HOST, "spark:3000".parse().unwrap());
+        for origin in [
+            "null",
+            "spark:3000",
+            "ftp://spark:3000",
+            "https://spark:3001",
+            "https://user@spark:3000",
+            "https://spark:3000/path",
+            "https://spark:3000?query",
+            "https://spark:3000#fragment",
+        ] {
+            headers.insert(header::ORIGIN, origin.parse().unwrap());
+            assert!(!same_origin(&headers), "{origin}");
+        }
+        headers.insert(header::ORIGIN, "https://Spark:3000".parse().unwrap());
+        assert!(same_origin(&headers));
+        headers.append(header::ORIGIN, "https://foreign.example".parse().unwrap());
+        assert!(!same_origin(&headers));
+        headers.insert(header::ORIGIN, "http://spark:3000".parse().unwrap());
+        headers.append(header::HOST, "foreign.example".parse().unwrap());
+        assert!(!same_origin(&headers));
+    }
+
+    #[tokio::test]
+    async fn foreign_origin_cannot_preflight_or_use_the_api() {
+        use reqwest::{Method, StatusCode};
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = spawn(dir.path()).await;
+        let client = reqwest::Client::new();
+        let dashboard = format!("{base}/api/dashboard");
+        let saved = client
+            .put(&dashboard)
+            .header("origin", &base)
+            .body("original")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(saved.status(), StatusCode::NO_CONTENT);
+
+        // A simple POST doesn't need a preflight. Reject it before dispatch,
+        // even if a proxy header claims the foreign host is ours.
+        for (method, path) in [
+            (Method::OPTIONS, "/api/dashboard"),
+            (Method::POST, "/api/discovery/scan"),
+            (Method::GET, "/api/dashboard"),
+            (Method::DELETE, "/api/dashboard"),
+        ] {
+            let mut request = client
+                .request(method.clone(), format!("{base}{path}"))
+                .header("origin", "https://foreign.example")
+                .header("forwarded", "host=foreign.example;proto=https")
+                .header("x-forwarded-host", "foreign.example");
+            if method == Method::OPTIONS {
+                request = request.header("access-control-request-method", "DELETE");
+            }
+            let response = request.send().await.unwrap();
+            assert!(!response
+                .headers()
+                .contains_key("access-control-allow-origin"));
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{method} {path}");
+        }
+        let read = client.get(&dashboard).send().await.unwrap();
+        assert_eq!(read.text().await.unwrap(), "original");
+    }
+
+    fn handshake(url: &str) -> reqwest::RequestBuilder {
+        reqwest::Client::new()
+            .get(url)
+            .header("connection", "Upgrade")
+            .header("upgrade", "websocket")
+            .header("sec-websocket-version", "13")
+            .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+    }
+
+    #[tokio::test]
+    async fn websocket_requires_matching_origin_when_present() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = spawn_with_logs(dir.path(), false).await;
+        check_websocket_origin(&base, "/ws").await;
+        #[cfg(target_os = "linux")]
+        check_websocket_origin(&base, "/ws/logs").await;
+    }
+
+    async fn check_websocket_origin(base: &str, path: &str) {
+        use reqwest::StatusCode;
+
+        let url = format!("{base}{path}");
+        for origin in ["https://foreign.example", "null", "http://127.0.0.1"] {
+            let resp = handshake(&url)
+                .header("origin", origin)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{path} {origin}");
+        }
+        for request in [handshake(&url), handshake(&url).header("origin", base)] {
+            let resp = request.send().await.unwrap();
+            assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+        }
+    }
+
+    #[tokio::test]
+    async fn export_only_serves_only_health_status_and_version_even_with_logs_enabled() {
+        use reqwest::{Method, StatusCode};
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = spawn_with_logs(dir.path(), true).await;
+        let client = reqwest::Client::new();
+        for path in ["/healthz", "/api/export-status", "/api/version"] {
+            let url = format!("{base}{path}");
+            let response = client.get(&url).send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            let write = client.post(&url).send().await.unwrap();
+            assert_eq!(write.status(), StatusCode::METHOD_NOT_ALLOWED, "{path}");
+        }
+        for (method, path) in [
+            (Method::GET, "/api/dashboard"),
+            (Method::PUT, "/api/dashboard"),
+            (Method::DELETE, "/api/dashboard"),
+            (Method::GET, "/api/history"),
+            (Method::GET, "/api/discovery"),
+            (Method::GET, "/api/gpus"),
+            (Method::POST, "/api/export/test"),
+            (Method::POST, "/api/engine-key/test"),
+            (Method::POST, "/api/discovery/scan"),
+            (Method::GET, "/"),
+            (Method::GET, "/index.html"),
+        ] {
+            let response = client
+                .request(method.clone(), format!("{base}{path}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{method} {path}");
+        }
+        for path in ["/ws", "/ws/logs"] {
+            let response = handshake(&format!("{base}{path}")).send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+        }
+        let foreign = client
+            .get(format!("{base}/api/export-status"))
+            .header("origin", "https://foreign.example")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(foreign.status(), StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]

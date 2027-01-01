@@ -22,7 +22,8 @@ export default defineConfig({
       },
       '/api': {
         target: backendUrl,
-        changeOrigin: true,
+        // Keep the browser Host so the API can validate Origin, as for /ws.
+        changeOrigin: false,
       },
     },
   },
