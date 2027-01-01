@@ -1363,6 +1363,13 @@ fn register_detection<'a>(
     state
 }
 
+async fn bounded_detection(
+    scan: impl std::future::Future<Output = Vec<detector::DetectedEngine>>,
+    budget: Duration,
+) -> Option<Vec<detector::DetectedEngine>> {
+    tokio::time::timeout(budget, scan).await.ok()
+}
+
 /// Runs the engine detection and metrics collection loop.
 ///
 /// This function is spawned as a background tokio task. It:
@@ -1435,7 +1442,7 @@ pub async fn engine_collector_loop(
         );
     }
 
-    let mut detection_interval = tokio::time::interval(Duration::from_secs(5));
+    let mut detection_interval = crate::metrics::collection_interval(Duration::from_secs(5));
     let mut poll_interval = tokio::time::interval(Duration::from_secs(1));
     // Do not replay several missed reads back-to-back after a slow probe.
     poll_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1451,9 +1458,14 @@ pub async fn engine_collector_loop(
                 // Refresh process list for scanning
                 detector::refresh_process_table(&mut sys);
 
-                let detected = detector::detect_engines(&sys, &client, &api_keys).await;
+                // A timed-out pass says nothing about which engines disappeared.
+                // Keep their registrations and PIDs, but still honor key revocations below.
+                let detected = bounded_detection(
+                    detector::detect_engines(&sys, &client, &api_keys),
+                    Duration::from_secs(4),
+                ).await;
 
-                for d in &detected {
+                for d in detected.iter().flatten() {
                     let state = register_detection(
                         &mut engine_map, &mut discovered_keys, d, &client, &override_keys,
                     );
@@ -1477,9 +1489,12 @@ pub async fn engine_collector_loop(
 
                 // Endpoints the operator adopted in the Settings dialog, so an
                 // engine on another host is polled without a restart.
-                let seen: std::collections::HashSet<&str> =
-                    detected.iter().map(|d| d.endpoint.as_str()).collect();
-                seed_adopted(&mut engine_map, seen, &*adopted.read().await, &client);
+                if let Some(pass) = &detected {
+                    let seen = pass.iter().map(|d| d.endpoint.as_str()).collect();
+                    seed_adopted(&mut engine_map, seen, &*adopted.read().await, &client);
+                } else {
+                    tracing::debug!("Engine detection timed out; retaining previous registrations");
+                }
 
                 // Give every known engine the key it should be polled with
                 // today, and rebuild an adapter whose key changed. The Settings
@@ -1541,11 +1556,10 @@ pub async fn engine_collector_loop(
                 // their PIDs are stale — the OS may recycle one onto an
                 // unrelated GPU process, turning the badge into a confident
                 // wrong guess. Clear them: empty = unknown = no badge.
-                let detected_keys: std::collections::HashSet<_> = detected
-                    .iter()
-                    .map(|d| (d.engine_type.clone(), d.endpoint.clone()))
-                    .collect();
-                clear_stale_pids(&mut engine_map, &detected_keys);
+                if let Some(pass) = detected {
+                    let detected_keys = pass.into_iter().map(|d| (d.engine_type, d.endpoint)).collect();
+                    clear_stale_pids(&mut engine_map, &detected_keys);
+                }
             }
 
             _ = poll_interval.tick() => {
@@ -1649,6 +1663,29 @@ pub async fn engine_collector_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn collection_ticks_do_not_burst_after_stalls() {
+        let interval = crate::metrics::collection_interval(Duration::from_secs(5));
+        assert_eq!(
+            interval.missed_tick_behavior(),
+            tokio::time::MissedTickBehavior::Delay
+        );
+    }
+
+    #[tokio::test]
+    async fn detection_timeout_is_not_an_empty_scan() {
+        let budget = Duration::from_millis(10);
+        let stalled = bounded_detection(std::future::pending(), budget);
+        let result = tokio::time::timeout(Duration::from_secs(1), stalled)
+            .await
+            .expect("discovery blocked engine polling");
+        assert!(result.is_none());
+        assert!(bounded_detection(async { vec![] }, budget)
+            .await
+            .unwrap()
+            .is_empty());
+    }
 
     /// Minimal adapter so `EngineState` can be constructed in tests. Only the
     /// identity and the declared metric groups are read; the probes are never
