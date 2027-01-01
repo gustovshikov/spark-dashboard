@@ -1,5 +1,6 @@
 use crate::metrics::NetworkMetrics;
 use std::net::IpAddr;
+use std::time::{Duration, Instant};
 
 /// Interface prefixes/names that are virtual (loopback, containers, VPNs, bridges).
 /// Physical / Wi-Fi names (`en*`, `eth*`, `wl*`, `wlan*`, `ww*`, `ib*`) are intentionally
@@ -63,9 +64,20 @@ fn is_global_ip(addr: &IpAddr) -> bool {
     }
 }
 
-/// Collect aggregate network I/O throughput metrics from sysinfo Networks.
-/// Since we refresh every ~1 second, the delta values approximate bytes/sec.
-pub fn collect_network_metrics(networks: &sysinfo::Networks) -> NetworkMetrics {
+/// sysinfo reports bytes since the previous refresh. Time the refreshes here,
+/// before any other collectors can delay snapshot assembly. The first tick
+/// establishes the baseline and reports zero throughput.
+pub fn collect_network_metrics(
+    networks: &mut sysinfo::Networks,
+    last_refresh: &mut Option<Instant>,
+) -> NetworkMetrics {
+    networks.refresh(true);
+    let now = Instant::now();
+    let elapsed = last_refresh
+        .replace(now)
+        .map(|previous| now.saturating_duration_since(previous))
+        .unwrap_or_default();
+
     let interfaces: Vec<InterfaceInfo> = networks
         .iter()
         .map(|(iface, data)| InterfaceInfo {
@@ -77,13 +89,20 @@ pub fn collect_network_metrics(networks: &sysinfo::Networks) -> NetworkMetrics {
         })
         .collect();
 
-    select_network_metrics(&interfaces)
+    select_network_metrics(&interfaces, elapsed)
+}
+
+fn bytes_per_second(bytes: u64, elapsed: Duration) -> u64 {
+    if elapsed.is_zero() {
+        return 0;
+    }
+    (bytes as f64 / elapsed.as_secs_f64()).round() as u64
 }
 
 /// Pick the primary interface name and scope rx/tx totals to real (non-virtual)
 /// interfaces. Falls back to the all-interfaces, most-traffic behavior only when no
 /// real interface exists (headless/offline edge), so the result is always defined.
-fn select_network_metrics(interfaces: &[InterfaceInfo]) -> NetworkMetrics {
+fn select_network_metrics(interfaces: &[InterfaceInfo], elapsed: Duration) -> NetworkMetrics {
     let mut candidates = interfaces.iter().filter(|i| !i.is_virtual).peekable();
 
     if candidates.peek().is_some() {
@@ -107,8 +126,8 @@ fn select_network_metrics(interfaces: &[InterfaceInfo]) -> NetworkMetrics {
 
         return NetworkMetrics {
             name: best.map(|i| i.name.clone()),
-            rx_bytes_per_sec: total_rx,
-            tx_bytes_per_sec: total_tx,
+            rx_bytes_per_sec: bytes_per_second(total_rx, elapsed),
+            tx_bytes_per_sec: bytes_per_second(total_tx, elapsed),
         };
     }
 
@@ -130,8 +149,8 @@ fn select_network_metrics(interfaces: &[InterfaceInfo]) -> NetworkMetrics {
 
     NetworkMetrics {
         name: primary_name,
-        rx_bytes_per_sec: total_rx,
-        tx_bytes_per_sec: total_tx,
+        rx_bytes_per_sec: bytes_per_second(total_rx, elapsed),
+        tx_bytes_per_sec: bytes_per_second(total_tx, elapsed),
     }
 }
 
@@ -150,9 +169,22 @@ mod tests {
     }
 
     #[test]
+    fn rates_use_elapsed_time_between_refreshes() {
+        let ifaces = [iface("eth0", 10_000, 2_500, true, false)];
+        for (elapsed_ms, rx, tx) in [(250, 40_000, 10_000), (5_000, 2_000, 500), (0, 0, 0)] {
+            let m = select_network_metrics(&ifaces, Duration::from_millis(elapsed_ms));
+            assert_eq!(
+                (m.rx_bytes_per_sec, m.tx_bytes_per_sec),
+                (rx, tx),
+                "{elapsed_ms} ms"
+            );
+        }
+    }
+
+    #[test]
     fn only_loopback_falls_back_to_loopback() {
         let ifaces = [iface("lo", 100, 200, false, true)];
-        let m = select_network_metrics(&ifaces);
+        let m = select_network_metrics(&ifaces, Duration::from_secs(1));
         assert_eq!(m.name.as_deref(), Some("lo"));
         assert_eq!(m.rx_bytes_per_sec, 100);
         assert_eq!(m.tx_bytes_per_sec, 200);
@@ -165,7 +197,7 @@ mod tests {
             iface("eth0", 100, 200, true, false),
             iface("docker0", 5_000, 5_000, false, true),
         ];
-        let m = select_network_metrics(&ifaces);
+        let m = select_network_metrics(&ifaces, Duration::from_secs(1));
         assert_eq!(m.name.as_deref(), Some("eth0"));
         // lo and docker0 excluded.
         assert_eq!(m.rx_bytes_per_sec, 100);
@@ -179,7 +211,7 @@ mod tests {
             iface("wlan0", 10, 10, true, false),
             iface("eth0", 1_000, 1_000, true, false),
         ];
-        let m = select_network_metrics(&ifaces);
+        let m = select_network_metrics(&ifaces, Duration::from_secs(1));
         assert_eq!(m.name.as_deref(), Some("eth0"));
         assert_eq!(m.rx_bytes_per_sec, 1_010);
         assert_eq!(m.tx_bytes_per_sec, 1_010);
@@ -191,7 +223,7 @@ mod tests {
             iface("eth0", 5, 5, false, false),
             iface("lo", 9_999, 9_999, false, true),
         ];
-        let m = select_network_metrics(&ifaces);
+        let m = select_network_metrics(&ifaces, Duration::from_secs(1));
         assert_eq!(m.name.as_deref(), Some("eth0"));
         assert_eq!(m.rx_bytes_per_sec, 5);
         assert_eq!(m.tx_bytes_per_sec, 5);
@@ -199,7 +231,7 @@ mod tests {
 
     #[test]
     fn empty_yields_none_and_zero() {
-        let m = select_network_metrics(&[]);
+        let m = select_network_metrics(&[], Duration::from_secs(1));
         assert_eq!(m.name, None);
         assert_eq!(m.rx_bytes_per_sec, 0);
         assert_eq!(m.tx_bytes_per_sec, 0);
@@ -245,11 +277,12 @@ mod tests {
     }
 
     #[test]
-    fn collect_network_metrics_with_fresh_networks_returns_zero_or_valid() {
-        let networks = sysinfo::Networks::new_with_refreshed_list();
-        let metrics = collect_network_metrics(&networks);
-        // First reading returns delta since process start, should be finite.
-        assert!(metrics.rx_bytes_per_sec < u64::MAX);
-        assert!(metrics.tx_bytes_per_sec < u64::MAX);
+    fn first_refresh_sets_baseline_and_returns_zero_rates() {
+        let mut networks = sysinfo::Networks::new();
+        let mut last_refresh = None;
+        let metrics = collect_network_metrics(&mut networks, &mut last_refresh);
+        assert!(last_refresh.is_some());
+        assert_eq!(metrics.rx_bytes_per_sec, 0);
+        assert_eq!(metrics.tx_bytes_per_sec, 0);
     }
 }
