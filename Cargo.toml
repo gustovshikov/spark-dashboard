@@ -50,7 +50,7 @@ futures-util = "0.3"
 rusqlite = { version = "0.41.1", features = ["bundled"] }
 # gzip for rotated event files. Default backend is the pure-Rust miniz_oxide, so
 # this adds no second C dependency.
-flate2 = "1.1.10"
+flate2 = "1.2.0"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 nvml-wrapper = "0.12"
