@@ -98,7 +98,8 @@ impl EngineAdapter for VllmAdapter {
             .get("/metrics")
             .send()
             .await
-            .ok()?
+            .ok()
+            .filter(|response| response.status().is_success())?
             .text()
             .await
             .ok()?;
@@ -873,6 +874,33 @@ vllm:generation_tokens_total 150.0
         // the warmup-adjusted counters would yield.
         assert_eq!(second.total_prompt_tokens, Some(200));
         assert_eq!(second.total_generation_tokens, Some(150));
+    }
+
+    #[tokio::test]
+    async fn failed_scrape_does_not_change_the_last_valid_counters() {
+        use super::super::test_server::TestServer;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let poll = AtomicUsize::new(0);
+        let server = TestServer::start(move |_| {
+            let replies = [(200, 100), (200, 150), (503, 0), (200, 120)];
+            let (status, tokens) = replies[poll.fetch_add(1, Ordering::SeqCst)];
+            (status, format!("vllm:generation_tokens_total {tokens}\n"))
+        })
+        .await;
+        let adapter = VllmAdapter::new(reqwest::Client::new(), server.url, None, None);
+        for expected in [100, 150] {
+            let metrics = adapter.get_metrics().await.unwrap();
+            assert_eq!(metrics.total_generation_tokens, Some(expected));
+            assert!(!adapter.counters_reset().await);
+        }
+        // Even a parseable error body must not cause or hide a restart.
+        assert!(adapter.get_metrics().await.is_none());
+        assert!(!adapter.counters_reset().await);
+        let restarted = adapter.get_metrics().await.unwrap();
+        assert_eq!(restarted.total_generation_tokens, Some(120));
+        assert!(adapter.counters_reset().await);
+        assert_eq!(restarted.tokens_per_sec, None);
     }
 
     /// Under data parallelism vLLM labels each engine core's series
