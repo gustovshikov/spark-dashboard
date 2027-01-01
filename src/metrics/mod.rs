@@ -13,6 +13,13 @@ use crate::engines::EngineSnapshot;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::broadcast;
 
+pub(crate) fn collection_interval(period: Duration) -> tokio::time::Interval {
+    // After a stall, leave a full sampling period before the next reading.
+    let mut interval = tokio::time::interval(period);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    interval
+}
+
 /// A complete snapshot of all hardware metrics at a point in time.
 #[derive(Clone, serde::Serialize, serde::Deserialize, Debug)]
 pub struct MetricsSnapshot {
@@ -46,7 +53,7 @@ pub async fn metrics_collector(
     gpu_disabled: crate::gpus::SharedGpuDisabled,
     gpu_inventory: crate::gpus::SharedGpuInventory,
 ) {
-    let mut interval = tokio::time::interval(Duration::from_millis(poll_interval_ms));
+    let mut interval = collection_interval(Duration::from_millis(poll_interval_ms));
 
     // Persistent sysinfo instances for delta-based metrics
     let mut sys = sysinfo::System::new();
@@ -267,7 +274,7 @@ pub async fn metrics_collector(
     gpu_disabled: crate::gpus::SharedGpuDisabled,
     gpu_inventory: crate::gpus::SharedGpuInventory,
 ) {
-    let mut interval = tokio::time::interval(Duration::from_millis(poll_interval_ms));
+    let mut interval = collection_interval(Duration::from_millis(poll_interval_ms));
 
     // Persistent sysinfo instances for delta-based metrics
     let mut sys = sysinfo::System::new();
