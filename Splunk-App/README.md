@@ -113,7 +113,9 @@ has no window rate. In a mixed-version Metrics selection, window readings
 therefore take priority over legacy readings. Both modes work with older
 collectors without reindexing.
 
-LIVE and count tiles use the latest available five-second bucket. Each bucket
+A missing LIVE rate in the newest five-second engine bucket stays blank rather
+than carrying an older rate forward. A measured zero remains zero, and the
+existing two-minute stale-feed guard still zeros the tiles. Each bucket
 averages the selected samples, not a sum across engines. The separate peak
 counter is the highest observed generation counter, **not** a lifetime total
 across restarts. Latency and the AVG tiles retain their ten-minute averages.
@@ -125,7 +127,7 @@ Metrics used:
 | GPU `i` | `gpu{i}.utilization_pct`, `gpu{i}.temperature_celsius`, `gpu{i}.power_watts`, `gpu{i}.memory_used_bytes`, `gpu{i}.memory_total_bytes` |
 | System | `cpu.utilization_pct`, `memory.used_bytes`, `memory.available_bytes`, `disk.read_bytes_per_sec`, `disk.write_bytes_per_sec`, `network.rx_bytes_per_sec`, `network.tx_bytes_per_sec` |
 | Engine (any detected engine: vllm, sglang, ollama, llamacpp, strata, infernix, basalt) | `inference_engine`/`model` identity fields, bare names: `{window_prompt_tokens_per_sec, window_tokens_per_sec, prompt_tokens_per_sec, avg_prompt_tokens_per_sec, per_request_prompt_tps, total_prompt_tokens, tokens_per_sec, avg_tokens_per_sec, per_request_tps, total_generation_tokens, ttft_ms, e2e_latency_ms, queue_time_ms, inter_token_latency_ms, avg_batch_size, req_running, req_waiting, total_requests, swapped_requests, preemptions_total, kv_cache_percent, prefix_cache_hit_rate, prefix_cache_queries_total, spec_decode_acceptance_rate, spec_decode_accepted_tokens_total, spec_decode_draft_tokens_total}`, plus the `model` field (the served model; the launch alias when the operator set one). The inter-token tile reads `inter_token_latency_ms`, **not** `tpot_ms` — only vLLM's adapter ever fills `tpot_ms`, while every engine fills `inter_token_latency_ms` |
-| Liveness | Feed: `count(tokens_per_sec)` for the selected engine over 3 m. HEC: latest connectivity heartbeat in the last hour (down after 180 s, unconfigured if none). |
+| Liveness | Feed: selected engine samples over 3 m, even during warmup. Events counts matching rows; Metrics counts `cpu.utilization_pct`, included on every engine sample, with the same engine/model filters. HEC: latest connectivity heartbeat in the last hour (down after 180 s, unconfigured if none). |
 
 ## Install
 
