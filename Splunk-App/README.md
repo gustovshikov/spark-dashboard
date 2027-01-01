@@ -116,9 +116,19 @@ collectors without reindexing.
 A missing LIVE rate in the newest five-second engine bucket stays blank rather
 than carrying an older rate forward. A measured zero remains zero, and the
 existing two-minute stale-feed guard still zeros the tiles. Each bucket
-averages the selected samples, not a sum across engines. The separate peak
-counter is the highest observed generation counter, **not** a lifetime total
-across restarts. Latency and the AVG tiles retain their ten-minute averages.
+averages the selected samples, not a sum across engines. Latency and the AVG tiles
+retain their ten-minute averages.
+
+**Generated tokens** estimates the total across retained runs. Every five
+minutes it reads retained samples for the selected engines and models. For
+each host/engine/model, it counts the first counter once, adds increases and
+uses the new reading after a decrease. For example, 100 → 150 → 150 → 3 → 8
+contributes 158, not 150 or 411. Metrics takes one maximum per second first.
+
+This is not a billing total. The first reading can include earlier work, old
+runs can age out, and missed resets or partial scrapes can skew the estimate.
+Avoid duplicate collectors and test hosts in the same index: different hosts
+are summed, and processes sharing the same series cannot be distinguished.
 
 Metrics used:
 
@@ -169,8 +179,8 @@ app's **default** context (`default/data/ui/views/`).
   **16 `ds.chain` sources** (`options.extend` → a base; 14 chart chains
   `| fields _time, <cols>` + the chart's original eval/fields tail, 2 single-value
   chains). There are also 2 dropdown sources (`ds_input_engines`,
-  `ds_input_models`) and 4 standalone searches (events, feed, HEC and peak
-  counter). Chains inherit the base refresh and add no search jobs.
+  `ds_input_models`) and 4 standalone searches (events, feed, HEC and generated
+  tokens). Chains inherit the base refresh and add no search jobs.
 - Layout: absolute, 2500×1400 canvas, `backgroundColor #08080a` (the user's
   2026-08-22 cosmetic revision; `perf/spark-dashboard.baseline.json` holds the
   pre-perf-tuning copy).
