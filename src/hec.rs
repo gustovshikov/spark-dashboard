@@ -3,7 +3,7 @@
 //! Subscribes to the same metrics broadcast channel as the local WebSocket UI
 //! and POSTs each active snapshot to a HEC endpoint as one event per
 //! reporting engine (plus any queued backlog and buffered GPU events). Design
-//! decisions live in `docs/adr/0001-splunk-hec-export.md`; the load-bearing
+//! decisions live in `docs/adr/0005-splunk-hec-export.md`; the load-bearing
 //! ones:
 //!
 //! - The UI broadcast is never paused or throttled for the exporter; a lagging
@@ -13,12 +13,8 @@
 //!   outage is a hole in the index by design. GPU events are the exception —
 //!   they are the page-worthy data and are buffered (bounded), flushed on
 //!   recovery.
-//! - Idle hosts export nothing: the silent gap in the index is the record of
-//!   idleness. GPU events and engine model events are never idle-gated; model
-//!   events fire only on first detection or model change.
-//! - Idle hosts export nothing: the silent gap in the index is the record of
-//!   idleness. The exception is the liveness probe, which doubles as a
-//!   connection heartbeat — in every state it POSTs a
+//! - Idle hosts skip samples unless SPARK_DASHBOARD_HEC_INCLUDE_IDLE=1.
+//!   The liveness probe doubles as a connection heartbeat — it POSTs a
 //!   `spark_dashboard.connectivity.test` marker every probe interval, so a
 //!   healthy endpoint always has recent connectivity data.
 //! - GPU events and engine model events are never idle-gated; model events
@@ -417,6 +413,7 @@ pub fn build_metric_events(
 // (they may contain request data) or change the stateless local sinks.
 #[derive(Default)]
 struct ExportWindow {
+    precise: bool,
     last: HashMap<(EngineType, String, Option<String>), TokenSample>,
 }
 
@@ -458,6 +455,7 @@ fn build_samples(
     mode: MetricMode,
     mut window: Option<&mut ExportWindow>,
 ) -> Vec<Value> {
+    let precise = window.as_ref().is_some_and(|w| w.precise);
     // Only match adjacent snapshots. Missing engines or scrapes break the series.
     let prior = window
         .as_mut()
@@ -499,6 +497,7 @@ fn build_samples(
             host,
             index,
             mode,
+            precise,
             fields,
         ));
     }
@@ -508,6 +507,7 @@ fn build_samples(
             host,
             index,
             mode,
+            precise,
             host_fields,
         ));
     }
@@ -744,6 +744,7 @@ fn metric_event(
     host: &str,
     index: &str,
     mode: MetricMode,
+    precise: bool,
     fields: Map<String, Value>,
 ) -> Value {
     let mut event = json!({
@@ -758,7 +759,7 @@ fn metric_event(
     let fields: Map<String, Value> = fields
         .into_iter()
         .map(|(key, value)| {
-            let number = if key.starts_with("metric_name:window_") {
+            let number = if precise || key.starts_with("metric_name:window_") {
                 decimal_metric_value(value)
             } else {
                 integer_metric_value(value)
@@ -1238,7 +1239,11 @@ pub async fn run_exporter(
 ) {
     let client = hec_client(insecure);
     let mut exporter = Exporter::new(probe_interval);
-    let mut window = ExportWindow::default();
+    let include_idle = std::env::var("SPARK_DASHBOARD_HEC_INCLUDE_IDLE").as_deref() == Ok("1");
+    let mut window = ExportWindow {
+        precise: std::env::var("SPARK_DASHBOARD_HEC_PRECISE").as_deref() == Ok("1"),
+        ..Default::default()
+    };
 
     loop {
         // The HEC target lives in a shared file that any instance can change;
@@ -1347,7 +1352,7 @@ pub async fn run_exporter(
                 }
             }
 
-            if !is_active(&snapshot) {
+            if !include_idle && !is_active(&snapshot) {
                 window.last.clear();
                 // Idle: the snapshot is dropped before queueing; the gap in
                 // the index is the record of idleness. A host that is idle
@@ -2622,6 +2627,19 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn precise_hec_preserves_fractional_samples_without_changing_local_sinks() {
+        let snap = snapshot(|s| s.cpu.aggregate_percent = 12.5);
+        let mut window = ExportWindow {
+            precise: true,
+            ..Default::default()
+        };
+        let events = build_samples(&snap, "host", "main", MetricMode::Events, Some(&mut window));
+        let local = build_metric_events(&snap, "host", "main", MetricMode::Events);
+        assert_eq!(events[0]["event"]["cpu_utilization_pct"], 12.5);
+        assert_eq!(local[0]["event"]["cpu_utilization_pct"], 13);
     }
 
     #[tokio::test]
