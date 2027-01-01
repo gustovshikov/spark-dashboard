@@ -27,9 +27,8 @@
  * (`metric_name:gpu0.utilization_pct` → `gpu0_utilization_pct` — see
  * `src/hec.rs::event_field_name`), which is the contract between the two.
  *
- * The three sources that are not wide aggregates (the peak-counter tile, the
- * data-feed pill, the HEC pill) are rewritten by hand below: a counter gauge
- * repeats across samples, so both modes use the highest observed counter.
+ * The three sources that are not wide aggregates (the generated-token tile,
+ * the data-feed pill and the HEC pill) are rewritten by hand below.
  *
  * Outputs (the canonical file is never modified):
  *   dashboards/spark-dashboard-events.json            # canonical JSON for the twin
@@ -166,16 +165,15 @@ function rewrite(id, source) {
         ' | eval status=if(c=0,"unconfigured",if(ref_time-last_seen>180,"down","live"))'
       );
 
-    case 'ds_eRZ5qtxj':
-      // A counter can reset. Show its high-water mark, not a lifetime sum.
-      // No inline `earliest`: this source carries its own queryParameters
-      // (earliest=0), exactly as the metrics version did.
+    case 'ds_eRZ5qtxj': {
+      // Keep the canonical per-series reset logic; only the input differs.
+      const tail = query.slice(query.indexOf('\n'));
+      if (!tail.startsWith('\n| where ')) throw new Error(`${id}: missing counter pipeline`);
       return (
-        `| search index=${EVENTS_INDEX} sourcetype=${SOURCETYPE} inference_engine=$engine$ model=$model$` +
-        ' | stats max(total_generation_tokens) as max_token' +
-        ' | rename max_token as lifetime_token_gen' +
-        ' | table lifetime_token_gen'
+        `| search index=${EVENTS_INDEX} sourcetype=${SOURCETYPE} inference_engine=$engine$ model=$model$ total_generation_tokens=*` +
+        ' | fields _time host inference_engine model total_generation_tokens' + tail
       );
+    }
 
     default:
       throw new Error(`${id}: an mstats source this tool does not know — refusing to emit a panel that silently returns nothing`);

@@ -598,7 +598,7 @@
       "options": {
         "backgroundColor": "transparent",
         "fontColor": "#a1a1aa",
-        "markdown": "**Generated tokens** - Highest counter observed:"
+        "markdown": "**Generated tokens** - Estimated across runs:"
       },
       "showLastUpdated": false,
       "showProgressBar": false,
@@ -1593,14 +1593,14 @@
       "type": "ds.chain"
     },
     "ds_eRZ5qtxj": {
-      "name": "Highest observed generation counter",
+      "name": "Estimated generated tokens across retained runs",
       "options": {
-        "query": "| mstats max(_value) as max_token WHERE index=ai-perf AND metric_name=total_generation_tokens AND inference_engine=$engine$ AND model=$model$\n| eval lifetime_token_gen = round(max_token,0)\n| table lifetime_token_gen",
+        "query": "| mstats max(_value) AS total_generation_tokens WHERE index=ai-perf AND metric_name=total_generation_tokens AND inference_engine=$engine$ AND model=$model$ BY host inference_engine model span=1s\n| where isnum(total_generation_tokens) AND total_generation_tokens>=0 | sort 0 host inference_engine model _time | streamstats window=1 current=f last(total_generation_tokens) AS prior BY host inference_engine model | eval added=if(isnull(prior) OR total_generation_tokens<prior,total_generation_tokens,total_generation_tokens-prior) | stats sum(added) AS observed_tokens",
         "queryParameters": {
           "earliest": "0",
           "latest": ""
         },
-        "refresh": 30,
+        "refresh": "5m",
         "refreshType": "interval"
       },
       "type": "ds.search"
