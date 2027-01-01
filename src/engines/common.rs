@@ -81,6 +81,11 @@ impl EngineHttp {
     }
 }
 
+/// Invalid counter samples are gaps, not resets or a new baseline.
+pub(super) fn valid_counter(value: f64) -> bool {
+    value.is_finite() && value >= 0.0
+}
+
 /// A token counter's rate between polls, and the running mean of its nonzero
 /// rates — the tokens/s and average tokens/s pair an adapter reports, once for
 /// generation tokens and once for prompt tokens.
@@ -96,14 +101,19 @@ pub(crate) struct CounterRate {
 impl CounterRate {
     /// Feed the counter's reading at `now`; returns `(rate, running mean)`.
     /// The rate is `None` on the first reading and whenever the counter is
-    /// absent (the previous reading is then kept); the mean is `None` until a
-    /// poll has seen throughput.
+    /// absent (the previous reading is then kept). A rollback starts a new
+    /// series, clearing both the previous reading and the mean.
     pub(crate) fn observe(
         &mut self,
         current: Option<f64>,
         now: Instant,
     ) -> (Option<f64>, Option<f64>) {
+        let current = current.filter(|&v| valid_counter(v));
         let rate = match (current, self.prev) {
+            (Some(current), Some((prev_val, _))) if current < prev_val => {
+                self.reset();
+                None
+            }
             (Some(current), Some((prev_val, prev_time))) => {
                 let elapsed = now.duration_since(prev_time).as_secs_f64();
                 (elapsed > 0.0).then(|| (current - prev_val) / elapsed)
@@ -221,6 +231,20 @@ mod tests {
             spec_live_acceptance_rate(Some((100.0, 200.0)), Some((100.0, 200.0))),
             None
         );
+    }
+
+    #[test]
+    fn counter_rate_restarts_after_a_regression_across_a_gap() {
+        let mut rate = CounterRate::default();
+        let start = Instant::now();
+        let mut at = |s, value| rate.observe(value, start + Duration::from_secs(s));
+        assert_eq!(at(0, Some(100.0)), (None, None));
+        assert_eq!(at(1, Some(150.0)), (Some(50.0), Some(50.0)));
+        for missing in [None, Some(f64::NAN), Some(f64::INFINITY), Some(-1.0)] {
+            assert_eq!(at(2, missing), (None, Some(50.0)));
+        }
+        assert_eq!(at(3, Some(120.0)), (None, None));
+        assert_eq!(at(4, Some(125.0)), (Some(5.0), Some(5.0)));
     }
 
     #[test]

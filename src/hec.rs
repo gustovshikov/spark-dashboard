@@ -426,7 +426,17 @@ struct TokenSample {
 
 impl TokenSample {
     fn push_rates(&self, old: &Self, fields: &mut Map<String, Value>) {
-        if self.launch_generation != old.launch_generation || old.ms == 0 || self.ms <= old.ms {
+        if self.launch_generation != old.launch_generation || old.ms == 0 {
+            return;
+        }
+        if self.ms == old.ms {
+            // A faster host tick can repeat an engine poll. Don't let the
+            // per-poll fallback count that same throughput a second time.
+            fields.remove("metric_name:tokens_per_sec");
+            fields.remove("metric_name:prompt_tokens_per_sec");
+            return;
+        }
+        if self.ms < old.ms {
             return;
         }
         let counters = [
@@ -2594,6 +2604,8 @@ mod tests {
                 (6000, 381, 11),
                 (6000, 381, 11),
                 (11000, 3, 20),
+                (0, 4, 21), // Legacy snapshots have no engine clock.
+                (0, 5, 22),
             ] {
                 let mut engine = engine_with(Some(1), Some(0));
                 engine.sampled_at_ms = ms;
@@ -2601,6 +2613,7 @@ mod tests {
                 m.total_generation_tokens = Some(generated);
                 m.total_prompt_tokens = Some(prompt);
                 m.tokens_per_sec = Some(0.0);
+                m.prompt_tokens_per_sec = Some(3.0);
                 let snap = snapshot(|s| s.engines.push(engine));
                 tx.send(serde_json::to_string(&snap).unwrap()).unwrap();
             }
@@ -2615,20 +2628,28 @@ mod tests {
                 .filter(|event| event["sourcetype"] == METRICS_SOURCTYPE)
                 .map(|event| event[body].clone())
                 .collect();
-            assert_eq!(posted.len(), 4);
+            assert_eq!(posted.len(), 6);
             let key = format!("{prefix}window_tokens_per_sec");
             assert_eq!(posted[1][&key], 72.2);
             assert_eq!(
                 posted[1][format!("{prefix}window_prompt_tokens_per_sec")],
                 0.2
             );
-            assert_eq!(posted[1][format!("{prefix}tokens_per_sec")], 0);
-            for index in [0, 2, 3] {
-                assert!(
-                    posted[index].get(&key).is_none(),
-                    "first, duplicate or reset"
-                );
+            for (field, rate) in [("tokens_per_sec", 0), ("prompt_tokens_per_sec", 3)] {
+                let poll_key = format!("{prefix}{field}");
+                for index in [0, 1, 4, 5] {
+                    assert_eq!(posted[index][&poll_key], rate, "first, fresh or legacy");
+                }
+                assert!(posted[2].get(&poll_key).is_none(), "stale {poll_key}");
+                let window_key = format!("{prefix}window_{field}");
+                for index in [0, 2, 3, 4, 5] {
+                    assert!(
+                        posted[index].get(&window_key).is_none(),
+                        "first, duplicate, reset or legacy"
+                    );
+                }
             }
+            assert_eq!(posted[2][format!("{prefix}total_generation_tokens")], 381);
         }
     }
 

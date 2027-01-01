@@ -474,6 +474,10 @@ impl EngineAdapter for InfernixAdapter {
         }
     }
 
+    async fn counters_reset(&self) -> bool {
+        self.warmup.lock().await.counters_reset
+    }
+
     async fn get_metrics(&self) -> Option<EngineMetrics> {
         let body = self
             .auth(
@@ -483,7 +487,8 @@ impl EngineAdapter for InfernixAdapter {
             )
             .send()
             .await
-            .ok()?
+            .ok()
+            .filter(|response| response.status().is_success())?
             .text()
             .await
             .ok()?;
@@ -918,14 +923,26 @@ mod tests {
         // metrics, so nothing is reported rather than a page of confident zeros.
         let unauthenticated =
             InfernixAdapter::new(reqwest::Client::new(), format!("http://{addr}"), None, None);
-        let leaked = unauthenticated
-            .get_metrics()
-            .await
-            .map(|m| (m.active_requests, m.total_requests));
-        assert!(
-            leaked.is_none() || leaked == Some((None, None)),
-            "401 body must not yield values: {leaked:?}"
-        );
+        assert!(unauthenticated.get_metrics().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn reports_a_token_reset_only_on_the_regressing_scrape() {
+        use super::super::test_server::TestServer;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let poll = AtomicUsize::new(0);
+        let server = TestServer::start(move |_| {
+            let tokens = [150, 120, 125][poll.fetch_add(1, Ordering::SeqCst)];
+            (200, format!("infernix_generation_tokens_total {tokens}\n"))
+        })
+        .await;
+        let adapter = InfernixAdapter::new(reqwest::Client::new(), server.url, None, None);
+        for (tokens, reset) in [(150, false), (120, true), (125, false)] {
+            let metrics = adapter.get_metrics().await.unwrap();
+            assert_eq!(metrics.total_generation_tokens, Some(tokens));
+            assert_eq!(adapter.counters_reset().await, reset);
+        }
     }
 
     /// The launcher front proxies `/health` but serves no `/metrics` — the
