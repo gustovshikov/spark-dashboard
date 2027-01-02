@@ -50,7 +50,8 @@ pub async fn metrics_collector(
 
     // Persistent sysinfo instances for delta-based metrics
     let mut sys = sysinfo::System::new();
-    let mut networks = sysinfo::Networks::new_with_refreshed_list();
+    let mut networks = sysinfo::Networks::new();
+    let mut network_refresh = None;
     let mut disks = sysinfo::Disks::new_with_refreshed_list();
     let mut disk_io = disk::DiskIoSampler::new();
     // Throttle reasons NVML asserted on the previous tick, for edge-triggering
@@ -131,7 +132,7 @@ pub async fn metrics_collector(
         // Refresh sysinfo state (MUST use same instances for deltas)
         sys.refresh_cpu_usage();
         sys.refresh_memory();
-        networks.refresh(true);
+        let network = network::collect_network_metrics(&mut networks, &mut network_refresh);
         disks.refresh(true);
 
         let timestamp_ms = SystemTime::now()
@@ -238,7 +239,7 @@ pub async fn metrics_collector(
             cpu: cpu::collect_cpu_metrics(&sys),
             memory: memory_metrics,
             disk: disk::collect_disk_metrics(&disks, &mut disk_io),
-            network: network::collect_network_metrics(&networks),
+            network,
             engines,
             gpu_events,
         };
@@ -270,7 +271,8 @@ pub async fn metrics_collector(
 
     // Persistent sysinfo instances for delta-based metrics
     let mut sys = sysinfo::System::new();
-    let mut networks = sysinfo::Networks::new_with_refreshed_list();
+    let mut networks = sysinfo::Networks::new();
+    let mut network_refresh = None;
     let mut disks = sysinfo::Disks::new_with_refreshed_list();
     let mut disk_io = disk::DiskIoSampler::new();
     // See the Linux collector: repeating throttle events are edge-triggered.
@@ -288,7 +290,7 @@ pub async fn metrics_collector(
 
         sys.refresh_cpu_usage();
         sys.refresh_memory();
-        networks.refresh(true);
+        let network = network::collect_network_metrics(&mut networks, &mut network_refresh);
         disks.refresh(true);
 
         let timestamp_ms = SystemTime::now()
@@ -345,7 +347,7 @@ pub async fn metrics_collector(
             cpu: cpu::collect_cpu_metrics(&sys),
             memory: memory::collect_memory_metrics(&sys),
             disk: disk::collect_disk_metrics(&disks, &mut disk_io),
-            network: network::collect_network_metrics(&networks),
+            network,
             engines,
             gpu_events,
         };
