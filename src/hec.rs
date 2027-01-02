@@ -1417,6 +1417,73 @@ async fn flush_events(
     }
 }
 
+/// What the settings dialog's Test-connection probe found. Fine-grained where
+/// the UI has dedicated copy (per ADR 0001), generic elsewhere.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TestOutcome {
+    /// 200 — the test event was ingested.
+    Ok,
+    /// 403 — the HEC token is invalid or disabled.
+    InvalidToken,
+    /// 400 with HEC code 7 — the token's `indexes` allowlist does not include
+    /// the configured index.
+    IndexDenied,
+    /// 429 — the HEC queue is full.
+    QueueFull,
+    /// 401 / 400 (other codes) — a configuration problem without dedicated
+    /// copy.
+    Misconfigured,
+    /// 5xx — the HEC server itself is failing.
+    ServerError,
+    /// DNS failure, refused connection, or timeout.
+    Unreachable,
+}
+
+/// POSTs the single connectivity test event and reports what the HEC endpoint
+/// answered. Like the exporter, this runs with the per-POST deadline, so a
+/// wedged HEC cannot wedge the settings dialog.
+pub async fn run_test(client: &reqwest::Client, target: &HecTarget, host: &str) -> TestOutcome {
+    let event = build_test_event(host, target.sample_index(), target.metrics_mode, now_ms());
+    let response = client
+        .post(&target.url)
+        .header("Authorization", format!("Splunk {}", target.token))
+        .header("Content-Type", "application/json")
+        .body(serde_json::to_string(&[event]).expect("test event serializes"))
+        .send()
+        .await;
+
+    match response {
+        Ok(response) => {
+            let status = response.status().as_u16();
+            if (200..300).contains(&status) {
+                TestOutcome::Ok
+            } else if status == 429 {
+                TestOutcome::QueueFull
+            } else if status == 403 || status == 401 {
+                // 403 and 401 are both the endpoint rejecting the token;
+                // which one a given deployment answers with varies.
+                TestOutcome::InvalidToken
+            } else if status >= 500 {
+                TestOutcome::ServerError
+            } else if status == 400 {
+                let body = response.text().await.unwrap_or_default();
+                let code = serde_json::from_str::<Value>(&body)
+                    .ok()
+                    .and_then(|value| value.get("code").and_then(Value::as_i64));
+                if code == Some(7) {
+                    TestOutcome::IndexDenied
+                } else {
+                    TestOutcome::Misconfigured
+                }
+            } else {
+                TestOutcome::Misconfigured
+            }
+        }
+        Err(_) => TestOutcome::Unreachable,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3086,72 +3153,5 @@ mod tests {
         assert_eq!(startup[0]["event"]["ip_address"], "127.0.0.1");
         assert_eq!(startup[0]["index"], "main");
         drop(task);
-    }
-}
-
-/// What the settings dialog's Test-connection probe found. Fine-grained where
-/// the UI has dedicated copy (per ADR 0001), generic elsewhere.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum TestOutcome {
-    /// 200 — the test event was ingested.
-    Ok,
-    /// 403 — the HEC token is invalid or disabled.
-    InvalidToken,
-    /// 400 with HEC code 7 — the token's `indexes` allowlist does not include
-    /// the configured index.
-    IndexDenied,
-    /// 429 — the HEC queue is full.
-    QueueFull,
-    /// 401 / 400 (other codes) — a configuration problem without dedicated
-    /// copy.
-    Misconfigured,
-    /// 5xx — the HEC server itself is failing.
-    ServerError,
-    /// DNS failure, refused connection, or timeout.
-    Unreachable,
-}
-
-/// POSTs the single connectivity test event and reports what the HEC endpoint
-/// answered. Like the exporter, this runs with the per-POST deadline, so a
-/// wedged HEC cannot wedge the settings dialog.
-pub async fn run_test(client: &reqwest::Client, target: &HecTarget, host: &str) -> TestOutcome {
-    let event = build_test_event(host, target.sample_index(), target.metrics_mode, now_ms());
-    let response = client
-        .post(&target.url)
-        .header("Authorization", format!("Splunk {}", target.token))
-        .header("Content-Type", "application/json")
-        .body(serde_json::to_string(&[event]).expect("test event serializes"))
-        .send()
-        .await;
-
-    match response {
-        Ok(response) => {
-            let status = response.status().as_u16();
-            if (200..300).contains(&status) {
-                TestOutcome::Ok
-            } else if status == 429 {
-                TestOutcome::QueueFull
-            } else if status == 403 || status == 401 {
-                // 403 and 401 are both the endpoint rejecting the token;
-                // which one a given deployment answers with varies.
-                TestOutcome::InvalidToken
-            } else if status >= 500 {
-                TestOutcome::ServerError
-            } else if status == 400 {
-                let body = response.text().await.unwrap_or_default();
-                let code = serde_json::from_str::<Value>(&body)
-                    .ok()
-                    .and_then(|value| value.get("code").and_then(Value::as_i64));
-                if code == Some(7) {
-                    TestOutcome::IndexDenied
-                } else {
-                    TestOutcome::Misconfigured
-                }
-            } else {
-                TestOutcome::Misconfigured
-            }
-        }
-        Err(_) => TestOutcome::Unreachable,
     }
 }
