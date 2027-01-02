@@ -272,9 +272,10 @@ impl EngineAdapter for VllmAdapter {
         // Cumulative prefix-cache queries — pass-through lifetime counter, the
         // volume the hit rate is derived from. Mirrors total_*_tokens: shown
         // raw and ungated by warmup so it stays continuous.
-        let prefix_cache_queries_total = parsed
+        let prefix_cache_queries_total = raw
             .counters
             .get("vllm_prefix_cache_queries_total")
+            .filter(|&&q| super::common::valid_counter(q))
             .map(|&q| q as u64);
 
         // Average queue wait time (from histogram)
@@ -761,9 +762,8 @@ vllm:generation_tokens_total 7890123.0
         assert_eq!(gen, Some(7_890_123));
     }
 
-    /// `prefix_cache_queries_total` is a pass-through lifetime counter read
-    /// off `parsed.counters` and cast f64 -> u64 (same boundary as the token
-    /// totals, ungated by warmup). Assert it propagates from the metrics body.
+    /// Verify the parser preserves the prefix-query counter. The adapter
+    /// test below checks the lifetime value across the warmup transition.
     #[test]
     fn prefix_cache_queries_roundtrip_from_metrics_body() {
         let body = "\
@@ -860,11 +860,13 @@ vllm:generation_tokens_total 42.0
 vllm:time_to_first_token_seconds_count 0.0
 vllm:prompt_tokens_total 100.0
 vllm:generation_tokens_total 50.0
+vllm:prefix_cache_queries_total 80.0
 ";
             const STEADY: &str = "\
 vllm:time_to_first_token_seconds_count 1.0
 vllm:prompt_tokens_total 200.0
 vllm:generation_tokens_total 150.0
+vllm:prefix_cache_queries_total 175.0
 ";
             if polls.fetch_add(1, Ordering::SeqCst) == 0 {
                 WARMUP.to_string()
@@ -888,6 +890,7 @@ vllm:generation_tokens_total 150.0
         let first = adapter.get_metrics().await.expect("first poll");
         assert!(first.warming_up);
         assert_eq!(first.total_generation_tokens, Some(50));
+        assert_eq!(first.prefix_cache_queries_total, Some(80));
 
         let second = adapter.get_metrics().await.expect("second poll");
         assert!(!second.warming_up);
@@ -895,6 +898,29 @@ vllm:generation_tokens_total 150.0
         // the warmup-adjusted counters would yield.
         assert_eq!(second.total_prompt_tokens, Some(200));
         assert_eq!(second.total_generation_tokens, Some(150));
+        assert_eq!(second.prefix_cache_queries_total, Some(175));
+    }
+
+    #[tokio::test]
+    async fn invalid_or_missing_prefix_queries_are_not_zero() {
+        use super::super::test_server::TestServer;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let poll = AtomicUsize::new(0);
+        let server = TestServer::start(move |_| {
+            let sample = ["-1", "NaN", "+Inf", "", "0"][poll.fetch_add(1, Ordering::SeqCst)];
+            let mut body = "vllm:time_to_first_token_seconds_count 1\n".to_string();
+            if !sample.is_empty() {
+                body.push_str(&format!("vllm:prefix_cache_queries_total {sample}\n"));
+            }
+            (200, body)
+        })
+        .await;
+        let adapter = VllmAdapter::new(reqwest::Client::new(), server.url.clone(), None, None);
+        for expected in [None, None, None, None, Some(0)] {
+            let metrics = adapter.get_metrics().await.unwrap();
+            assert_eq!(metrics.prefix_cache_queries_total, expected);
+        }
     }
 
     #[tokio::test]
