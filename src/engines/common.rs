@@ -106,7 +106,11 @@ impl CounterRate {
         let rate = match (current, self.prev) {
             (Some(current), Some((prev_val, prev_time))) => {
                 let elapsed = now.duration_since(prev_time).as_secs_f64();
-                (elapsed > 0.0).then(|| (current - prev_val) / elapsed)
+                if elapsed > 0.0 {
+                    Some((current - prev_val) / elapsed)
+                } else {
+                    None
+                }
             }
             _ => None,
         };
@@ -120,7 +124,11 @@ impl CounterRate {
                 self.accum.1 += 1;
             }
         }
-        let mean = (self.accum.1 > 0).then(|| self.accum.0 / self.accum.1 as f64);
+        let mean = if self.accum.1 > 0 {
+            Some(self.accum.0 / self.accum.1 as f64)
+        } else {
+            None
+        };
         (rate, mean)
     }
 

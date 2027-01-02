@@ -309,10 +309,16 @@ impl From<RustingRequestRecord> for StrataRequestRecord {
             prompt_tokens: r.prompt_tokens,
             output_tokens: r.completion_tokens,
             prompt_ms: (r.prefill_ms > 0.0).then_some(r.prefill_ms),
-            decode_tok_s: (r.decode_ms > 0.0 && r.completion_tokens > 0)
-                .then(|| r.completion_tokens as f64 * 1000.0 / r.decode_ms),
-            hit_rate: (r.prompt_tokens > 0)
-                .then(|| r.cached_tokens as f64 * 100.0 / r.prompt_tokens as f64),
+            decode_tok_s: if r.decode_ms > 0.0 && r.completion_tokens > 0 {
+                Some(r.completion_tokens as f64 * 1000.0 / r.decode_ms)
+            } else {
+                None
+            },
+            hit_rate: if r.prompt_tokens > 0 {
+                Some(r.cached_tokens as f64 * 100.0 / r.prompt_tokens as f64)
+            } else {
+                None
+            },
         }
     }
 }
@@ -394,22 +400,44 @@ fn map_metrics(reply: StrataMetricsReply) -> EngineMetrics {
         0
     };
 
-    let per_request_tps =
-        (t.decode_ms > 0.0).then(|| t.output_tokens as f64 / (t.decode_ms / 1000.0));
-    let per_request_prompt_tps =
-        (t.prompt_ms > 0.0).then(|| t.prompt_tokens as f64 / (t.prompt_ms / 1000.0));
+    let per_request_tps = if t.decode_ms > 0.0 {
+        Some(t.output_tokens as f64 / (t.decode_ms / 1000.0))
+    } else {
+        None
+    };
+    let per_request_prompt_tps = if t.prompt_ms > 0.0 {
+        Some(t.prompt_tokens as f64 / (t.prompt_ms / 1000.0))
+    } else {
+        None
+    };
     // A zero ms sum means the wire carries no lifetime measurement at all
     // (rustingstrata's `/api/stats`), not a confident zero duration — the
     // means read blank. A front that has settled a request has nonzero sums.
-    let tpot_ms =
-        (t.output_tokens > 0 && t.decode_ms > 0.0).then(|| t.decode_ms / t.output_tokens as f64);
-    let ttft_ms = (t.requests > 0 && t.prompt_ms > 0.0).then(|| t.prompt_ms / t.requests as f64);
-    let e2e_latency_ms = (t.requests > 0 && t.prompt_ms + t.decode_ms > 0.0)
-        .then(|| (t.prompt_ms + t.decode_ms) / t.requests as f64);
-    let prefix_cache_hit_rate =
-        (t.prompt_tokens > 0).then(|| (t.reused as f64 / t.prompt_tokens as f64) * 100.0);
-    let spec_decode_acceptance_rate = (t.drafts_offered > 0)
-        .then(|| (t.drafts_accepted as f64 / t.drafts_offered as f64) * 100.0);
+    let tpot_ms = if t.output_tokens > 0 && t.decode_ms > 0.0 {
+        Some(t.decode_ms / t.output_tokens as f64)
+    } else {
+        None
+    };
+    let ttft_ms = if t.requests > 0 && t.prompt_ms > 0.0 {
+        Some(t.prompt_ms / t.requests as f64)
+    } else {
+        None
+    };
+    let e2e_latency_ms = if t.requests > 0 && t.prompt_ms + t.decode_ms > 0.0 {
+        Some((t.prompt_ms + t.decode_ms) / t.requests as f64)
+    } else {
+        None
+    };
+    let prefix_cache_hit_rate = if t.prompt_tokens > 0 {
+        Some((t.reused as f64 / t.prompt_tokens as f64) * 100.0)
+    } else {
+        None
+    };
+    let spec_decode_acceptance_rate = if t.drafts_offered > 0 {
+        Some((t.drafts_accepted as f64 / t.drafts_offered as f64) * 100.0)
+    } else {
+        None
+    };
 
     EngineMetrics {
         // Live rates come straight from the engine's own per-job measurement;
