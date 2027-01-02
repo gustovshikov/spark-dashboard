@@ -3007,6 +3007,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn manual_vllm_restarts_on_disjoint_server_pids_without_a_probe_gap() {
+        use super::super::{
+            create_adapter, register_detection, test_server::TestServer, EngineState,
+        };
+        use std::sync::{Arc, Mutex};
+
+        let launch = Arc::new(Mutex::new(("first", 10)));
+        let served = launch.clone();
+        let server = TestServer::start(move |r| {
+            let (model, count) = *served.lock().unwrap();
+            match r.path.as_str() {
+                "/health" => (200, String::new()),
+                "/metrics" => (
+                    200,
+                    format!(
+                        "vllm:generation_tokens_total {count}\n\
+                         vllm:time_to_first_token_seconds_count {count}\n"
+                    ),
+                ),
+                "/v1/models" => (200, format!(r#"{{"data":[{{"id":"{model}"}}]}}"#)),
+                _ => (404, String::new()),
+            }
+        })
+        .await;
+        let client = reqwest::Client::new();
+        let key = (EngineType::Vllm, server.url.clone());
+        let adapter = create_adapter(key.0.clone(), key.1.clone(), client.clone(), None, None);
+        let mut seeded = EngineState::new(adapter, DeploymentMode::Native);
+        let first = seeded.poll().await;
+        assert_eq!(first.model.unwrap().name, "first");
+        let pinned = HashSet::from([key.clone()]);
+        let mut map = HashMap::from([(key, seeded)]);
+        let mut keys = HashMap::new();
+
+        // Learning a PID or missing one isn't a restart. The next server
+        // has already overtaken both counters and shares a worker PID.
+        let mut d = candidate(&server.url, DeploymentMode::Native, &[10]);
+        for pids in [vec![10], vec![10, 11], vec![]] {
+            d.server_pids = pids;
+            d.pids = d.server_pids.clone();
+            d.pids.push(99);
+            let state = register_detection(&mut map, &mut keys, &d, &client, &pinned);
+            assert_eq!(state.launch_generation, first.launch_generation);
+        }
+        *launch.lock().unwrap() = ("second", 100);
+        d.server_pids = vec![20];
+        d.pids = vec![20, 99];
+        let state = register_detection(&mut map, &mut keys, &d, &client, &pinned);
+        let second = state.poll().await;
+        assert_eq!(second.model.unwrap().name, "second");
+        assert_ne!(second.launch_generation, first.launch_generation);
+        let metrics = second.metrics.unwrap();
+        assert_eq!(metrics.total_generation_tokens, Some(100));
+        assert_eq!(metrics.warming_up, first.metrics.unwrap().warming_up);
+        let next = register_detection(&mut map, &mut keys, &d, &client, &pinned);
+        let next = next.poll().await;
+        assert_eq!(next.launch_generation, second.launch_generation);
+        let asks = server
+            .requests()
+            .iter()
+            .filter(|r| r.path == "/v1/models")
+            .count();
+        assert_eq!(asks, 2);
+    }
+
+    #[tokio::test]
     async fn a_new_server_on_the_same_endpoint_replaces_the_launch_hint() {
         use super::super::{register_detection, test_server::TestServer};
         let server = TestServer::start(|_| (401, String::new())).await;
