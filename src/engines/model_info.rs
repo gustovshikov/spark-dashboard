@@ -37,6 +37,10 @@ impl ModelResolver {
         }
     }
 
+    pub(super) fn reset_launch(&mut self) {
+        *self = Self::new(self.served_model.take());
+    }
+
     /// The engine's model, resolved through `/v1/models` with `http`, and why
     /// the engine's own answer is missing when it is.
     pub(crate) async fn resolve(&self, http: &EngineHttp) -> ModelResolution {
@@ -225,7 +229,7 @@ async fn fetch_hf_model_info(
     let url = format!("https://huggingface.co/api/models/{}", model_id);
 
     let hf_client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(2))
         .build()
         .ok()?;
 

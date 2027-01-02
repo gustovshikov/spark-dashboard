@@ -344,6 +344,15 @@ fn map_metrics(parsed: &ParsedMetrics, raw: &ParsedMetrics, blank: bool) -> Engi
 
 #[async_trait]
 impl EngineAdapter for InfernixAdapter {
+    fn reset_launch(&mut self) {
+        *self = Self::new(
+            self.client.clone(),
+            self.endpoint.clone(),
+            self.served_model.clone(),
+            self.api_key.clone(),
+        );
+    }
+
     fn engine_type(&self) -> EngineType {
         EngineType::Infernix
     }
@@ -469,6 +478,10 @@ impl EngineAdapter for InfernixAdapter {
                 metadata_error: Some(ModelMetadataError::Unavailable),
             },
         }
+    }
+
+    async fn counters_reset(&self) -> bool {
+        self.warmup.lock().await.counters_reset
     }
 
     async fn get_metrics(&self) -> Option<EngineMetrics> {
@@ -951,6 +964,25 @@ mod tests {
         let unauthenticated =
             InfernixAdapter::new(reqwest::Client::new(), format!("http://{addr}"), None, None);
         assert!(unauthenticated.get_metrics().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn reports_a_token_reset_only_on_the_regressing_scrape() {
+        use super::super::test_server::TestServer;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let poll = AtomicUsize::new(0);
+        let server = TestServer::start(move |_| {
+            let tokens = [150, 120, 125][poll.fetch_add(1, Ordering::SeqCst)];
+            (200, format!("infernix_generation_tokens_total {tokens}\n"))
+        })
+        .await;
+        let adapter = InfernixAdapter::new(reqwest::Client::new(), server.url, None, None);
+        for (tokens, reset) in [(150, false), (120, true), (125, false)] {
+            let metrics = adapter.get_metrics().await.unwrap();
+            assert_eq!(metrics.total_generation_tokens, Some(tokens));
+            assert_eq!(adapter.counters_reset().await, reset);
+        }
     }
 
     /// The launcher front proxies `/health` but serves no `/metrics` — the

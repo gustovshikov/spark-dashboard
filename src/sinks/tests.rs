@@ -37,6 +37,9 @@ fn gpu(index: u32, utilization: u32) -> GpuMetrics {
 
 fn engine(endpoint: &str, model: Option<&str>, running: Option<u64>) -> EngineSnapshot {
     EngineSnapshot {
+        sampled_at_ms: 0,
+        sampled_mono_ms: 0,
+        launch_generation: 0,
         api_key_source: None,
         metric_groups: MetricGroup::all(),
         engine_type: EngineType::Vllm,

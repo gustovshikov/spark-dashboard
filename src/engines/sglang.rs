@@ -186,6 +186,15 @@ fn spec_acceptance(parsed: &ParsedMetrics) -> Option<(f64, Option<f64>)> {
 
 #[async_trait]
 impl EngineAdapter for SglangAdapter {
+    fn reset_launch(&mut self) {
+        self.gen_rate = Mutex::default();
+        self.prompt_rate = Mutex::default();
+        self.model.reset_launch();
+        self.warmup.get_mut().reset_launch();
+        self.drafter = Mutex::default();
+        self.metrics_off = AtomicBool::new(false);
+    }
+
     fn engine_type(&self) -> EngineType {
         EngineType::Sglang
     }
@@ -238,6 +247,10 @@ impl EngineAdapter for SglangAdapter {
 
     async fn get_model_info(&self) -> ModelResolution {
         self.model.resolve(&self.http).await
+    }
+
+    async fn counters_reset(&self) -> bool {
+        self.warmup.lock().await.counters_reset
     }
 
     async fn get_metrics(&self) -> Option<EngineMetrics> {
@@ -1094,8 +1107,10 @@ sglang:time_to_first_token_seconds_bucket{le=\"+Inf\",role=\"decode\"} 4
         assert_eq!(third.prefix_cache_queries_total, Some(7));
         assert!(third.tokens_per_sec.is_some_and(|tps| tps > 0.0));
         assert!(third.ttft_ms.is_some_and(|ms| ms > 0.0));
+        assert!(!adapter.counters_reset().await);
         let restarted = adapter.get_metrics().await.unwrap();
         assert_eq!(restarted.total_generation_tokens, Some(10));
+        assert!(adapter.counters_reset().await);
     }
 
     /// SGLang's model identity goes through the resolver vLLM uses, so an
