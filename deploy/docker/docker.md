@@ -175,8 +175,28 @@ All are optional; defaults match the binary. Set them in `.env`.
 | `SPARK_DASHBOARD_STATE_DIR`         | `/var/lib/spark-dashboard` | Where saved dashboards live; move the volume mount with it. |
 | `SPARK_DASHBOARD_GPU_INDEX`         | _(unset)_   | Optional NVML GPU index; unset monitors all GPUs.    |
 | `SPARK_DASHBOARD_SIMULATE_GPUS`     | `0`         | Dev aid: append N fictive GPUs with simulated data.  |
+| `SPARK_DASHBOARD_EXPORT_ONLY`       | `0`         | Set to `1` for health, version and export status only. |
 | `SPARK_DASHBOARD_PROVIDER_API_KEY`  | _(unset)_   | Fallback API key for auth-gated engines.             |
 | `RUST_LOG`                          | `info`      | Log filter (`error`/`warn`/`info`/`debug`/`trace`).  |
+
+## Export-only mode
+
+Use a build from this checkout, not the original project’s published image.
+For example, set `SPARK_DASHBOARD_IMAGE=spark-dashboard:local` in `.env`
+and run `docker compose up -d --build` before configuring HEC.
+
+Configure and test HEC on a trusted network before enabling export-only mode.
+With the default volume, the saved HEC configuration survives recreation.
+Set `SPARK_DASHBOARD_EXPORT_ONLY=1` in `.env` and run `docker compose up -d`.
+The binary accepts `1`/`0`, `true`/`false`, `yes`/`no` and `on`/`off`
+(case-insensitive) and rejects invalid values before binding. Compose supplies
+`0` when the variable is unset or empty, so set it explicitly for headless use.
+Check `/healthz`, `/api/version` and `/api/export-status`; `/` should return
+404. If it serves the dashboard, check the image and the effective flags.
+Neither WebSocket is served, even with the log viewer enabled. That flag
+still permits container log forwarding to a configured HEC target. Export-only
+mode restricts routes, not network access. It does not enable HEC or add
+authentication.
 
 ## Health
 
