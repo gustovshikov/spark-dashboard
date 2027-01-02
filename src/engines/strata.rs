@@ -467,6 +467,11 @@ fn map_metrics(reply: StrataMetricsReply) -> EngineMetrics {
 
 #[async_trait]
 impl EngineAdapter for StrataAdapter {
+    fn reset_launch(&mut self) {
+        self.gen_rate = Mutex::default();
+        self.stats_wire = AtomicBool::new(false);
+    }
+
     fn engine_type(&self) -> EngineType {
         EngineType::Strata
     }

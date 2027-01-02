@@ -83,7 +83,9 @@ impl EngineHttp {
 
 /// Invalid counter samples are gaps, not resets or a new baseline.
 pub(super) fn valid_counter(value: f64) -> bool {
-    value.is_finite() && value >= 0.0
+    // u64::MAX rounds up to 2^64 as an f64. Exclude that bound to avoid
+    // saturating the displayed total or seeding rates with a bogus reading.
+    (0.0..u64::MAX as f64).contains(&value)
 }
 
 /// A token counter's rate between polls, and the running mean of its nonzero

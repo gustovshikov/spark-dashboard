@@ -379,22 +379,27 @@ export function aggregateEngines(engines: readonly EngineSnapshot[]): AggregateS
   const specDraftTokens = sumOrNull(get('spec_decode_draft_tokens_total'))
   const specAcceptedTokens = sumOrNull(get('spec_decode_accepted_tokens_total'))
   const specDrafts = sumOrNull(get('spec_decode_drafts_total'))
-  const ratio = (num: number | null, den: number | null, scale = 1): number | null =>
-    num !== null && den !== null && den > 0 ? (num / den) * scale : null
   const acceptedTokens = get('spec_decode_accepted_tokens_total')
   const draftRounds = get('spec_decode_drafts_total')
-  const pooledRounds = sumOrNull(draftRounds.filter((_, i) => acceptedTokens[i] !== null))
   const withFigureOnlyEngines = (
-    pooled: number | null,
+    denominators: Array<number | null>,
     key: 'spec_decode_acceptance_rate' | 'spec_decode_mean_acceptance_length',
-  ) =>
-    weightedMeanOrNull([
-      { value: pooled, weight: pooledRounds },
+    scale = 1,
+  ) => {
+    // Keep the raw sums above, but never divide counters from different sets
+    // of engines when one side of a pair is unavailable or invalid.
+    const paired = denominators.map((den, i) => acceptedTokens[i] !== null && den !== null && den > 0)
+    const numerator = sumOrNull(acceptedTokens.filter((_, i) => paired[i]))
+    const denominator = sumOrNull(denominators.filter((_, i) => paired[i]))
+    const pooled = numerator !== null && denominator !== null ? (numerator / denominator) * scale : null
+    return weightedMeanOrNull([
+      { value: pooled, weight: sumOrNull(draftRounds.filter((_, i) => paired[i])) },
       ...get(key).map((value, i) => ({
         value: acceptedTokens[i] === null ? value : null,
         weight: draftRounds[i],
       })),
     ])
+  }
 
   return {
     running_count: running.length,
@@ -420,8 +425,9 @@ export function aggregateEngines(engines: readonly EngineSnapshot[]): AggregateS
     spec_decode_accepted_tokens_total: specAcceptedTokens,
     spec_decode_drafts_total: specDrafts,
     spec_decode_acceptance_rate: withFigureOnlyEngines(
-      ratio(specAcceptedTokens, specDraftTokens, 100),
+      get('spec_decode_draft_tokens_total'),
       'spec_decode_acceptance_rate',
+      100,
     ),
     // Live TAR is a per-poll rolling value with no underlying delta exposed
     // here to re-sum, so we weight each engine's live TAR by its lifetime
@@ -437,7 +443,7 @@ export function aggregateEngines(engines: readonly EngineSnapshot[]): AggregateS
       })),
     ),
     spec_decode_mean_acceptance_length: withFigureOnlyEngines(
-      ratio(specAcceptedTokens, pooledRounds),
+      draftRounds,
       'spec_decode_mean_acceptance_length',
     ),
 

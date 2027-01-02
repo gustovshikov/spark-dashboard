@@ -115,7 +115,15 @@ event when no engine reports metrics.)
   retains up to three decimal places for HEC samples. New `window_tokens_per_sec`
   and `window_prompt_tokens_per_sec` always use this precision: their inputs are
   cumulative counter deltas and the elapsed time between engine reads at adjacent
-  export ticks. Local sinks keep their previous rounding and fields.
+  export ticks. The interval comes from the collector's monotonic clock, not
+  the host timestamp. Window rates include warmup activity in the raw totals;
+  the adapter's own rates can still be absent while it establishes a baseline.
+  Repeated polls and a change of launch suppress both window and fallback rates.
+  Local sinks do not calculate export windows. The shared host field list also
+  adds available swap totals, swap usage, memory pressure and speculative draft
+  rounds (`spec_decode_drafts_total`) to SQLite history as well as HEC.
+  Memory pressure (`some avg10`, percent) retains up to three decimal places
+  even without precise mode; unsupported readings are absent, not zero.
 - **gpu_events** (XID faults, power/thermal) are **not** metrics: they go as
   JSON events to a separate conventional index (`events_index` config field,
   default `main` — a metrics-type index cannot mix events and metrics).

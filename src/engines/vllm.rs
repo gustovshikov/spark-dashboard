@@ -79,6 +79,14 @@ impl VllmAdapter {
 
 #[async_trait]
 impl EngineAdapter for VllmAdapter {
+    fn reset_launch(&mut self) {
+        self.gen_rate = Mutex::default();
+        self.prompt_rate = Mutex::default();
+        self.model.reset_launch();
+        self.warmup.get_mut().reset_launch();
+        self.prev_spec_decode = Mutex::default();
+    }
+
     fn engine_type(&self) -> EngineType {
         EngineType::Vllm
     }
@@ -184,18 +192,15 @@ impl EngineAdapter for VllmAdapter {
         // absolute lifetime request count, not the post-baseline delta. Read
         // from `raw` so the value stays continuous across the warmup→active
         // transition rather than snapping back to zero.
-        let total_requests = raw
-            .counters
-            .get("vllm_time_to_first_token_seconds_count")
-            .map(|&c| c as u64);
+        let total_requests = raw.lifetime_total("vllm_time_to_first_token_seconds_count");
 
         // Cumulative token totals are pass-through display fields too: read
         // the absolute values from `raw` (engine lifetime), not the
         // baseline-subtracted `parsed`, so a dashboard attach does not reset
         // what the engine has already processed. Same pattern as
         // `total_requests`.
-        let lifetime_prompt_tokens = raw.counters.get("vllm_prompt_tokens_total");
-        let lifetime_generation_tokens = raw.counters.get("vllm_generation_tokens_total");
+        let total_prompt_tokens = raw.lifetime_total("vllm_prompt_tokens_total");
+        let total_generation_tokens = raw.lifetime_total("vllm_generation_tokens_total");
 
         // Per-request avg TPS from time_per_output_token histogram: 1 / avg_TPOT
         // v1: vllm_request_time_per_output_token_seconds, v0.6: vllm_time_per_output_token_seconds
@@ -272,11 +277,7 @@ impl EngineAdapter for VllmAdapter {
         // Cumulative prefix-cache queries — pass-through lifetime counter, the
         // volume the hit rate is derived from. Mirrors total_*_tokens: shown
         // raw and ungated by warmup so it stays continuous.
-        let prefix_cache_queries_total = raw
-            .counters
-            .get("vllm_prefix_cache_queries_total")
-            .filter(|&&q| super::common::valid_counter(q))
-            .map(|&q| q as u64);
+        let prefix_cache_queries_total = raw.lifetime_total("vllm_prefix_cache_queries_total");
 
         // Average queue wait time (from histogram)
         let queue_time_ms = mean_ms(
@@ -286,10 +287,7 @@ impl EngineAdapter for VllmAdapter {
 
         // Total preemptions — pass-through display field, read absolute value
         // from `raw` so the lifetime count stays continuous across baselining.
-        let preemptions_total = raw
-            .counters
-            .get("vllm_num_preemptions_total")
-            .map(|v| *v as u64);
+        let preemptions_total = raw.lifetime_total("vllm_num_preemptions_total");
 
         // Speculative decoding. vLLM only emits these counters when the served
         // model has speculative decoding configured, so their presence is the
@@ -299,21 +297,20 @@ impl EngineAdapter for VllmAdapter {
         // vLLM's prometheus_client appends `_total` to counter names, so try the
         // `_total` key first and fall back to the bare logical name.
         let spec_counter = |name: &str| -> Option<f64> {
-            raw.counters
-                .get(&format!("vllm_spec_decode_{name}_total"))
-                .or_else(|| raw.counters.get(&format!("vllm_spec_decode_{name}")))
-                .copied()
+            let total = format!("vllm_spec_decode_{name}_total");
+            if raw.counters.contains_key(&total) {
+                raw.lifetime_counter(&total)
+            } else {
+                raw.lifetime_counter(&format!("vllm_spec_decode_{name}"))
+            }
         };
         let spec_draft = spec_counter("num_draft_tokens");
         let spec_accepted = spec_counter("num_accepted_tokens");
         let spec_drafts = spec_counter("num_drafts");
 
-        // Prometheus counters are non-negative by spec; clamp before the lossy
-        // f64->u64 cast so a malformed/negative sample can never wrap to a huge
-        // value (same boundary as `preemptions_total` / `total_requests`).
-        let spec_decode_draft_tokens_total = spec_draft.map(|v| v.max(0.0) as u64);
-        let spec_decode_accepted_tokens_total = spec_accepted.map(|v| v.max(0.0) as u64);
-        let spec_decode_drafts_total = spec_drafts.map(|v| v.max(0.0) as u64);
+        let spec_decode_draft_tokens_total = spec_draft.map(|v| v as u64);
+        let spec_decode_accepted_tokens_total = spec_accepted.map(|v| v as u64);
+        let spec_decode_drafts_total = spec_drafts.map(|v| v as u64);
 
         // Lifetime token acceptance rate (TAR) = accepted / draft * 100.
         let spec_decode_acceptance_rate = spec_acceptance_rate(spec_accepted, spec_draft);
@@ -422,8 +419,8 @@ impl EngineAdapter for VllmAdapter {
             queue_time_ms: if blank { None } else { queue_time_ms },
             inter_token_latency_ms: if blank { None } else { inter_token_latency_ms },
             preemptions_total,
-            total_prompt_tokens: lifetime_prompt_tokens.map(|&v| v as u64),
-            total_generation_tokens: lifetime_generation_tokens.map(|&v| v as u64),
+            total_prompt_tokens,
+            total_generation_tokens,
             prefix_cache_queries_total,
             avg_batch_size: if blank { None } else { avg_batch_size },
             ttft_percentiles: if blank { None } else { ttft_percentiles },
@@ -902,24 +899,45 @@ vllm:prefix_cache_queries_total 175.0
     }
 
     #[tokio::test]
-    async fn invalid_or_missing_prefix_queries_are_not_zero() {
+    async fn invalid_lifetime_counters_and_missing_samples_are_not_zero() {
         use super::super::test_server::TestServer;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let poll = AtomicUsize::new(0);
         let server = TestServer::start(move |_| {
-            let sample = ["-1", "NaN", "+Inf", "", "0"][poll.fetch_add(1, Ordering::SeqCst)];
-            let mut body = "vllm:time_to_first_token_seconds_count 1\n".to_string();
+            let sample =
+                ["-1", "NaN", "+Inf", "-Inf", "1e30", "", "0"][poll.fetch_add(1, Ordering::SeqCst)];
+            let mut body = "vllm:num_requests_running 1\n".to_string();
             if !sample.is_empty() {
-                body.push_str(&format!("vllm:prefix_cache_queries_total {sample}\n"));
+                for key in [
+                    "time_to_first_token_seconds_count",
+                    "prompt_tokens_total",
+                    "generation_tokens_total",
+                    "prefix_cache_queries_total",
+                    "num_preemptions_total",
+                    "spec_decode_num_draft_tokens_total",
+                    "spec_decode_num_accepted_tokens_total",
+                    "spec_decode_num_drafts_total",
+                ] {
+                    body.push_str(&format!("vllm:{key} {sample}\n"));
+                }
             }
             (200, body)
         })
         .await;
         let adapter = VllmAdapter::new(reqwest::Client::new(), server.url.clone(), None, None);
-        for expected in [None, None, None, None, Some(0)] {
-            let metrics = adapter.get_metrics().await.unwrap();
-            assert_eq!(metrics.prefix_cache_queries_total, expected);
+        for expected in [None, None, None, None, None, None, Some(0)] {
+            let m = adapter.get_metrics().await.unwrap();
+            assert_eq!(m.total_requests, expected);
+            assert_eq!(m.total_prompt_tokens, expected);
+            assert_eq!(m.total_generation_tokens, expected);
+            assert_eq!(m.prefix_cache_queries_total, expected);
+            assert_eq!(m.preemptions_total, expected);
+            assert_eq!(m.spec_decode_draft_tokens_total, expected);
+            assert_eq!(m.spec_decode_accepted_tokens_total, expected);
+            assert_eq!(m.spec_decode_drafts_total, expected);
+            assert_eq!(m.spec_decode_acceptance_rate, None);
+            assert_eq!(m.spec_decode_mean_acceptance_length, None);
         }
     }
 

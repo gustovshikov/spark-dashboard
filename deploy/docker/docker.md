@@ -48,9 +48,14 @@ without `--build`.
 Configure and test HEC on a trusted network before enabling export-only mode.
 With the default volume, the saved HEC configuration survives recreation.
 Set `SPARK_DASHBOARD_EXPORT_ONLY=1` in `.env` and run `docker compose up -d`.
+The binary accepts `1`/`0`, `true`/`false`, `yes`/`no` and `on`/`off`
+(case-insensitive) and rejects invalid values before binding. Compose supplies
+`0` when the variable is unset or empty, so set it explicitly for headless use.
 Check `/healthz`, `/api/version` and `/api/export-status`; `/` should return
 404. If it serves the dashboard, check the image and the effective flags.
-This restricts routes, not network access. It does not enable HEC or add
+Neither WebSocket is served, even with the log viewer enabled. That flag
+still permits container log forwarding to a configured HEC target. Export-only
+mode restricts routes, not network access. It does not enable HEC or add
 authentication.
 
 ## Networking modes
