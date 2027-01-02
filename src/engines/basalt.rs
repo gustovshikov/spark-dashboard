@@ -220,17 +220,41 @@ fn map_metrics(reply: BasaltMetricsReply, seen: &BasaltSeen) -> EngineMetrics {
         0
     };
 
-    let per_request_tps =
-        (t.decode_ms > 0.0).then(|| t.output_tokens as f64 / (t.decode_ms / 1000.0));
-    let per_request_prompt_tps =
-        (t.prompt_ms > 0.0).then(|| t.prompt_tokens as f64 / (t.prompt_ms / 1000.0));
-    let tpot_ms = (t.output_tokens > 0).then(|| t.decode_ms / t.output_tokens as f64);
-    let ttft_ms = (t.counted > 0).then(|| t.prompt_ms / t.counted as f64);
-    let e2e_latency_ms = (t.counted > 0).then(|| t.duration_ms / t.counted as f64);
-    let prefix_cache_hit_rate =
-        (t.prompt_tokens > 0).then(|| (t.reused as f64 / t.prompt_tokens as f64) * 100.0);
-    let spec_decode_acceptance_rate = (t.drafts_offered > 0)
-        .then(|| (t.drafts_accepted as f64 / t.drafts_offered as f64) * 100.0);
+    let per_request_tps = if t.decode_ms > 0.0 {
+        Some(t.output_tokens as f64 / (t.decode_ms / 1000.0))
+    } else {
+        None
+    };
+    let per_request_prompt_tps = if t.prompt_ms > 0.0 {
+        Some(t.prompt_tokens as f64 / (t.prompt_ms / 1000.0))
+    } else {
+        None
+    };
+    let tpot_ms = if t.output_tokens > 0 {
+        Some(t.decode_ms / t.output_tokens as f64)
+    } else {
+        None
+    };
+    let ttft_ms = if t.counted > 0 {
+        Some(t.prompt_ms / t.counted as f64)
+    } else {
+        None
+    };
+    let e2e_latency_ms = if t.counted > 0 {
+        Some(t.duration_ms / t.counted as f64)
+    } else {
+        None
+    };
+    let prefix_cache_hit_rate = if t.prompt_tokens > 0 {
+        Some((t.reused as f64 / t.prompt_tokens as f64) * 100.0)
+    } else {
+        None
+    };
+    let spec_decode_acceptance_rate = if t.drafts_offered > 0 {
+        Some((t.drafts_accepted as f64 / t.drafts_offered as f64) * 100.0)
+    } else {
+        None
+    };
 
     EngineMetrics {
         tokens_per_sec: l.tok_s,
