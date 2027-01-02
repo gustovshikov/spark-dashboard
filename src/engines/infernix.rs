@@ -179,10 +179,9 @@ fn map_metrics(parsed: &ParsedMetrics, raw: &ParsedMetrics, blank: bool) -> Engi
     // request counter. The engine's own `requests_total` carries an `outcome`
     // label, and the Prometheus parser keys samples by name alone — reading it
     // would report one arbitrary outcome as the total.
-    let total_requests = counter(raw, C_TTFT_COUNT).map(|v| v.max(0.0) as u64);
-
-    let lifetime_prompt_tokens = counter(raw, C_PROMPT_TOKENS);
-    let lifetime_generation_tokens = counter(raw, C_GENERATION_TOKENS);
+    let total_requests = raw.lifetime_total(C_TTFT_COUNT);
+    let total_prompt_tokens = raw.lifetime_total(C_PROMPT_TOKENS);
+    let total_generation_tokens = raw.lifetime_total(C_GENERATION_TOKENS);
 
     // Prefix cache: input tokens served from exact checkpoints over all input
     // tokens bound — a token-level hit rate, same shape as vLLM's pair.
@@ -193,9 +192,7 @@ fn map_metrics(parsed: &ParsedMetrics, raw: &ParsedMetrics, blank: bool) -> Engi
         (Some(cached), Some(total)) if total > 0.0 => Some((cached / total) * 100.0),
         _ => None,
     };
-    let prefix_cache_queries_total = counter(raw, C_PROMPT_TOKENS).map(|v| v.max(0.0) as u64);
-
-    let preemptions_total = counter(raw, C_PREEMPTIONS).map(|v| v.max(0.0) as u64);
+    let preemptions_total = raw.lifetime_total(C_PREEMPTIONS);
 
     // Average tokens per decode batch = sum of batch sizes / batch executions.
     let avg_batch_size = derived(
@@ -297,9 +294,9 @@ fn map_metrics(parsed: &ParsedMetrics, raw: &ParsedMetrics, blank: bool) -> Engi
     // Speculative decoding. Present only when a speculative backend is
     // configured; their absence is what hides the section in the UI, so
     // lifetime values are read absolute and ungated by warmup.
-    let spec_rounds = counter(raw, C_SPEC_ROUNDS);
-    let spec_draft = counter(raw, C_SPEC_DRAFT_TOKENS);
-    let spec_accepted = counter(raw, C_SPEC_ACCEPTED_TOKENS);
+    let spec_rounds = raw.lifetime_counter(C_SPEC_ROUNDS);
+    let spec_draft = raw.lifetime_counter(C_SPEC_DRAFT_TOKENS);
+    let spec_accepted = raw.lifetime_counter(C_SPEC_ACCEPTED_TOKENS);
 
     EngineMetrics {
         active_requests,
@@ -308,10 +305,10 @@ fn map_metrics(parsed: &ParsedMetrics, raw: &ParsedMetrics, blank: bool) -> Engi
         kv_cache_percent,
         kv_cache_is_estimated: false,
         total_requests,
-        total_prompt_tokens: lifetime_prompt_tokens.map(|v| v.max(0.0) as u64),
-        total_generation_tokens: lifetime_generation_tokens.map(|v| v.max(0.0) as u64),
+        total_prompt_tokens,
+        total_generation_tokens,
         prefix_cache_hit_rate,
-        prefix_cache_queries_total,
+        prefix_cache_queries_total: total_prompt_tokens,
         preemptions_total,
         avg_batch_size,
         ttft_ms,
@@ -334,9 +331,9 @@ fn map_metrics(parsed: &ParsedMetrics, raw: &ParsedMetrics, blank: bool) -> Engi
         },
         ttft_buckets: if blank { None } else { buckets_for(H_TTFT) },
         e2e_buckets: if blank { None } else { buckets_for(H_E2E) },
-        spec_decode_draft_tokens_total: spec_draft.map(|v| v.max(0.0) as u64),
-        spec_decode_accepted_tokens_total: spec_accepted.map(|v| v.max(0.0) as u64),
-        spec_decode_drafts_total: spec_rounds.map(|v| v.max(0.0) as u64),
+        spec_decode_draft_tokens_total: spec_draft.map(|v| v as u64),
+        spec_decode_accepted_tokens_total: spec_accepted.map(|v| v as u64),
+        spec_decode_drafts_total: spec_rounds.map(|v| v as u64),
         spec_decode_acceptance_rate: spec_acceptance_rate(spec_accepted, spec_draft),
         spec_decode_mean_acceptance_length: spec_mean_acceptance_length(spec_accepted, spec_rounds),
         // Filled by `get_metrics`: per-poll rates and the live acceptance rate
@@ -483,7 +480,8 @@ impl EngineAdapter for InfernixAdapter {
             )
             .send()
             .await
-            .ok()?
+            .ok()
+            .filter(|response| response.status().is_success())?
             .text()
             .await
             .ok()?;
@@ -810,6 +808,40 @@ mod tests {
         assert!(m.e2e_percentiles.is_some() && m.e2e_buckets.is_some());
     }
 
+    #[test]
+    fn invalid_lifetime_counters_are_gaps() {
+        for (sample, expected) in [
+            ("-1", None),
+            ("NaN", None),
+            ("+Inf", None),
+            ("-Inf", None),
+            ("1e30", None),
+            ("0", Some(0)),
+        ] {
+            let raw = parse_prometheus_text(&format!(
+                "infernix_time_to_first_token_seconds_count {sample}\n\
+                 infernix_prompt_tokens_total {sample}\n\
+                 infernix_generation_tokens_total {sample}\n\
+                 infernix_preemptions_total {sample}\n\
+                 infernix_spec_decode_rounds_total {sample}\n\
+                 infernix_spec_decode_draft_tokens_total {sample}\n\
+                 infernix_spec_decode_accepted_tokens_total {sample}\n"
+            ))
+            .unwrap();
+            let m = map_metrics(&raw, &raw, true);
+            assert_eq!(m.total_requests, expected, "{sample}");
+            assert_eq!(m.total_prompt_tokens, expected, "{sample}");
+            assert_eq!(m.total_generation_tokens, expected, "{sample}");
+            assert_eq!(m.prefix_cache_queries_total, expected, "{sample}");
+            assert_eq!(m.preemptions_total, expected, "{sample}");
+            assert_eq!(m.spec_decode_draft_tokens_total, expected, "{sample}");
+            assert_eq!(m.spec_decode_accepted_tokens_total, expected, "{sample}");
+            assert_eq!(m.spec_decode_drafts_total, expected, "{sample}");
+            assert_eq!(m.spec_decode_acceptance_rate, None);
+            assert_eq!(m.spec_decode_mean_acceptance_length, None);
+        }
+    }
+
     /// Infernix counts verification rounds, not draft attempts, so rounds are
     /// what `drafts` means for this engine.
     #[test]
@@ -918,14 +950,7 @@ mod tests {
         // metrics, so nothing is reported rather than a page of confident zeros.
         let unauthenticated =
             InfernixAdapter::new(reqwest::Client::new(), format!("http://{addr}"), None, None);
-        let leaked = unauthenticated
-            .get_metrics()
-            .await
-            .map(|m| (m.active_requests, m.total_requests));
-        assert!(
-            leaked.is_none() || leaked == Some((None, None)),
-            "401 body must not yield values: {leaked:?}"
-        );
+        assert!(unauthenticated.get_metrics().await.is_none());
     }
 
     /// The launcher front proxies `/health` but serves no `/metrics` — the

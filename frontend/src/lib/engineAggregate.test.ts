@@ -191,6 +191,22 @@ describe('aggregateEngines', () => {
     expect(snap.spec_decode_mean_acceptance_length).toBeCloseTo(740 / 300, 5)
   })
 
+  it('pools only complete pairs for each speculative ratio without hiding raw totals', () => {
+    const snap = aggregateEngines([
+      engine('Running', fullMetrics({
+        spec_decode_accepted_tokens_total: 60,
+        spec_decode_draft_tokens_total: 100,
+        spec_decode_drafts_total: 20,
+      }), 'http://localhost:8000'),
+      engine('Running', fullMetrics({ spec_decode_accepted_tokens_total: 50 }), 'http://localhost:8001'),
+      engine('Running', fullMetrics({ spec_decode_draft_tokens_total: 300 }), 'http://localhost:8002'),
+    ])
+    expect(snap.spec_decode_accepted_tokens_total).toBe(110)
+    expect(snap.spec_decode_draft_tokens_total).toBe(400)
+    expect(snap.spec_decode_acceptance_rate).toBeCloseTo(60)
+    expect(snap.spec_decode_mean_acceptance_length).toBeCloseTo(3)
+  })
+
   // SGLang reports its acceptance figures as gauges and keeps no token
   // counters, so it cannot enter the pooled sums; it enters with its own
   // figures, weighted by its draft rounds — counted in the coverage, and in

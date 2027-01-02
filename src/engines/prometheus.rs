@@ -28,6 +28,19 @@ pub struct ParsedMetrics {
 }
 
 impl ParsedMetrics {
+    /// Raw counts bypass warmup filtering. Reject bad samples before computing
+    /// ratios or casting (which would saturate to zero or u64::MAX).
+    pub(super) fn lifetime_counter(&self, name: &str) -> Option<f64> {
+        self.counters
+            .get(name)
+            .copied()
+            .filter(|&v| super::common::valid_counter(v))
+    }
+
+    pub(super) fn lifetime_total(&self, name: &str) -> Option<u64> {
+        self.lifetime_counter(name).map(|v| v as u64)
+    }
+
     /// A gauge summed across its label series — for a count whose series
     /// partition the engine's work, one per data-parallel rank or engine core:
     /// requests running, requests waiting. `None` when the gauge is absent.
@@ -80,6 +93,20 @@ pub fn parse_prometheus_text(body: &str) -> Option<ParsedMetrics> {
     let mut counters: HashMap<String, f64> = HashMap::new();
     let mut histograms: HashMap<String, Vec<(f64, f64)>> = HashMap::new();
 
+    // A bad series invalidates the whole counter. Keep the key (some adapters
+    // distinguish missing from malformed) without letting another rank's
+    // positive contribution cancel a negative sample.
+    let mut add_counter = |name: &str, value: f64| {
+        let total = counters.entry(name.to_owned()).or_default();
+        if super::common::valid_counter(*total) {
+            *total = if super::common::valid_counter(value) {
+                *total + value
+            } else {
+                value
+            };
+        }
+    };
+
     for sample in &scrape.samples {
         match &sample.value {
             prometheus_parse::Value::Gauge(v) => {
@@ -92,7 +119,7 @@ pub fn parse_prometheus_text(body: &str) -> Option<ParsedMetrics> {
                     });
             }
             prometheus_parse::Value::Counter(v) => {
-                *counters.entry(sample.metric.clone()).or_insert(0.0) += *v;
+                add_counter(&sample.metric, *v);
             }
             prometheus_parse::Value::Histogram(buckets) => {
                 // `prometheus-parse` aggregates `_bucket` lines into one
@@ -120,7 +147,7 @@ pub fn parse_prometheus_text(body: &str) -> Option<ParsedMetrics> {
                 // treat as gauge.
                 let name = &sample.metric;
                 if name.ends_with("_sum") || name.ends_with("_count") || name.ends_with("_total") {
-                    *counters.entry(name.clone()).or_insert(0.0) += *v;
+                    add_counter(name, *v);
                 } else {
                     gauges.entry(name.clone()).or_default().push(GaugeSeries {
                         labels: (*sample.labels).clone(),
@@ -278,6 +305,27 @@ vllm:num_requests_running 0.0
         assert!(!parsed
             .counters
             .contains_key("vllm_prefix_cache_queries_total"));
+    }
+
+    #[test]
+    fn invalid_lifetime_counters_cannot_hide_in_a_label_sum() {
+        let raw = parse_prometheus_text(
+            r#"
+# TYPE vllm:prompt_tokens_total counter
+vllm:prompt_tokens_total{engine="0"} -1
+vllm:prompt_tokens_total{engine="1"} 20
+sglang:time_to_first_token_seconds_count{rank="0"} 10
+sglang:time_to_first_token_seconds_count{rank="1"} -1
+vllm:generation_tokens_total 42
+"#,
+        )
+        .unwrap();
+        assert_eq!(raw.lifetime_total("vllm_prompt_tokens_total"), None);
+        assert_eq!(
+            raw.lifetime_total("sglang_time_to_first_token_seconds_count"),
+            None
+        );
+        assert_eq!(raw.lifetime_total("vllm_generation_tokens_total"), Some(42));
     }
 
     /// A counter split across label series — vLLM's per-engine-core series

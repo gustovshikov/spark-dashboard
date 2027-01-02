@@ -11,6 +11,7 @@
 //! range.
 //!
 //! See `WarmupTracker` for the state machine and `observe()` contract.
+use super::common::valid_counter;
 use super::prometheus::ParsedMetrics;
 use std::collections::HashMap;
 
@@ -46,6 +47,9 @@ pub struct WarmupTracker {
     /// carries reads as zero requests forever, and warmup never ends.
     trigger_key: &'static str,
     state: WarmupState,
+    // Last valid readings: a restart may stay above the frozen baseline.
+    last_counters: HashMap<String, f64>,
+    pub(super) counters_reset: bool,
 }
 
 /// Result of a single `observe()` call. Callers should:
@@ -83,6 +87,8 @@ impl WarmupTracker {
         Self {
             skip_requests,
             trigger_key,
+            last_counters: HashMap::new(),
+            counters_reset: false,
             state: WarmupState::Warming {
                 initial_total: None,
             },
@@ -93,14 +99,76 @@ impl WarmupTracker {
     /// warmup. Mutates internal state (initial cursor, baseline snapshot,
     /// regression resets).
     pub fn observe(&mut self, parsed: &ParsedMetrics) -> WarmupOutput {
-        let current_total = parsed
-            .counters
-            .get(self.trigger_key)
-            .map(|v| *v as u64)
-            .unwrap_or(0);
+        // A missing trigger can mean no requests yet. A malformed one is
+        // not a zero and must not establish or reset the attach cursor.
+        let current_total = if parsed.counters.contains_key(self.trigger_key) {
+            parsed.lifetime_total(self.trigger_key)
+        } else {
+            Some(0)
+        };
+        // Filter before subtraction: max(0, NaN) would fabricate a zero.
+        let mut cleaned;
+        let parsed = if parsed.counters.values().all(|&v| valid_counter(v)) {
+            parsed
+        } else {
+            cleaned = parsed.clone();
+            cleaned.counters.retain(|_, v| valid_counter(*v));
+            &cleaned
+        };
+
+        self.counters_reset = parsed.counters.iter().any(|(key, current)| {
+            self.last_counters
+                .get(key)
+                .is_some_and(|last| current < last)
+        });
+        // Keep the last reading across partial scrapes, not just the frozen
+        // baseline. Don't accumulate arbitrary new series or span a restart.
+        if self.counters_reset {
+            self.last_counters.clear();
+        } else {
+            // Token counters can appear after baseline. llama.cpp uses its
+            // generation counter as the trigger; the other engines use TTFT.
+            let prefix = self.trigger_key.split('_').next().unwrap_or_default();
+            let baseline = match &self.state {
+                WarmupState::Active { baseline } => Some(&baseline.counters),
+                WarmupState::Warming { .. } => None,
+            };
+            self.last_counters.retain(|key, _| {
+                key == self.trigger_key
+                    || baseline.is_some_and(|counters| counters.contains_key(key))
+                    || matches!(
+                        key.strip_prefix(prefix),
+                        Some("_prompt_tokens_total" | "_generation_tokens_total")
+                    )
+            });
+        }
+        for (key, value) in &parsed.counters {
+            self.last_counters.insert(key.clone(), *value);
+        }
+        if self.counters_reset {
+            self.state = WarmupState::Warming {
+                initial_total: current_total,
+            };
+            return WarmupOutput {
+                warming_up: true,
+                just_transitioned: false,
+                adjusted: clone_passthrough(parsed),
+            };
+        }
 
         match &self.state {
             WarmupState::Warming { initial_total } => {
+                let current_total = match current_total {
+                    Some(total) => total,
+                    None if self.skip_requests == 0 => 0,
+                    None => {
+                        return WarmupOutput {
+                            warming_up: true,
+                            just_transitioned: false,
+                            adjusted: clone_passthrough(parsed),
+                        }
+                    }
+                };
                 // First poll captures the cursor; subsequent polls measure
                 // progress against it. With `skip_requests = 0` the cursor is
                 // captured and the threshold check below transitions the
@@ -149,20 +217,6 @@ impl WarmupTracker {
                 }
             }
             WarmupState::Active { baseline } => {
-                if counter_regression(parsed, baseline) {
-                    // Engine restarted (counter dropped). Re-enter warming
-                    // with a fresh cursor so the next `skip_requests` are
-                    // treated as warmup.
-                    self.state = WarmupState::Warming {
-                        initial_total: Some(current_total),
-                    };
-                    return WarmupOutput {
-                        warming_up: true,
-                        just_transitioned: false,
-                        adjusted: clone_passthrough(parsed),
-                    };
-                }
-
                 let adjusted = subtract_baseline(parsed, baseline);
                 WarmupOutput {
                     warming_up: false,
@@ -180,21 +234,6 @@ impl WarmupTracker {
 /// remain populated.
 fn clone_passthrough(parsed: &ParsedMetrics) -> ParsedMetrics {
     parsed.clone()
-}
-
-/// Returns true if any baselined counter has dropped below its baseline value
-/// — the canonical "engine restarted" signal. We compare every baselined key,
-/// not just the trigger, because a partial restart that resets only some
-/// counters is still a restart and still warrants re-baselining.
-fn counter_regression(parsed: &ParsedMetrics, baseline: &HistogramBaseline) -> bool {
-    for (key, baseline_val) in &baseline.counters {
-        if let Some(current) = parsed.counters.get(key) {
-            if *current < *baseline_val {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 /// Compute `parsed - baseline` for every counter and histogram while leaving
@@ -419,6 +458,17 @@ mod tests {
     }
 
     #[test]
+    fn invalid_lifetime_counters_do_not_move_the_warmup_cursor() {
+        let mut t = WarmupTracker::new(2, TRIGGER_COUNT_KEY);
+        let scrape = |v| metrics(&[(TRIGGER_COUNT_KEY, v)], &[], &[]);
+        assert!(t.observe(&scrape(f64::NAN)).warming_up);
+        assert!(t.observe(&scrape(50.0)).warming_up);
+        assert!(t.observe(&scrape(-1.0)).warming_up);
+        assert!(t.observe(&scrape(51.0)).warming_up);
+        assert!(t.observe(&scrape(52.0)).just_transitioned);
+    }
+
+    #[test]
     fn warming_regression_resets_initial_cursor() {
         let mut t = WarmupTracker::new(3, TRIGGER_COUNT_KEY);
         let _ = t.observe(&metrics(&[(TRIGGER_COUNT_KEY, 10.0)], &[], &[]));
@@ -457,6 +507,88 @@ mod tests {
             WarmupState::Warming { initial_total } => assert_eq!(*initial_total, Some(1)),
             _ => panic!("should be warming again"),
         }
+    }
+
+    #[test]
+    fn restart_below_baseline_after_missing_counter_restarts_warmup() {
+        let mut t = WarmupTracker::new(0, TRIGGER_COUNT_KEY);
+        let scrape = |tokens| metrics(&[(TRIGGER_COUNT_KEY, 1.0), ("tokens", tokens)], &[], &[]);
+        assert!(t.observe(&scrape(100.0)).just_transitioned);
+        assert_eq!(t.observe(&scrape(150.0)).adjusted.counters["tokens"], 50.0);
+        let missing = metrics(&[(TRIGGER_COUNT_KEY, 1.0)], &[], &[]);
+        assert!(!t.observe(&missing).warming_up);
+        assert!(!t.counters_reset);
+        assert!(t.observe(&scrape(5.0)).warming_up);
+        assert!(t.counters_reset);
+        assert!(t.observe(&scrape(10.0)).just_transitioned);
+        assert_eq!(t.observe(&scrape(13.0)).adjusted.counters["tokens"], 3.0);
+    }
+
+    #[test]
+    fn token_regression_above_baseline_survives_partial_scrapes() {
+        for key in ["vllm_generation_tokens_total", "vllm_prompt_tokens_total"] {
+            let mut t = WarmupTracker::new(0, TRIGGER_COUNT_KEY);
+            let scrape = |tokens| metrics(&[(TRIGGER_COUNT_KEY, 1.0), (key, tokens)], &[], &[]);
+            assert!(t.observe(&scrape(100.0)).just_transitioned);
+            assert_eq!(t.observe(&scrape(150.0)).adjusted.counters[key], 50.0);
+            let partial = metrics(&[(TRIGGER_COUNT_KEY, 1.0)], &[], &[]);
+            for _ in 0..2 {
+                assert!(!t.observe(&partial).adjusted.counters.contains_key(key));
+                assert!(!t.counters_reset);
+            }
+            // Still above baseline, but below the last value used for a rate.
+            assert!(t.observe(&scrape(120.0)).warming_up);
+            assert!(t.counters_reset);
+            assert!(t.observe(&scrape(125.0)).just_transitioned);
+            assert!(!t.counters_reset);
+            assert_eq!(t.observe(&scrape(127.0)).adjusted.counters[key], 2.0);
+        }
+    }
+
+    #[test]
+    fn invalid_token_readings_do_not_replace_the_last_valid_counter() {
+        let mut t = WarmupTracker::new(0, TRIGGER_COUNT_KEY);
+        let scrape = |v| metrics(&[("vllm_generation_tokens_total", v)], &[], &[]);
+        t.observe(&scrape(100.0));
+        t.observe(&scrape(150.0));
+        for invalid in [
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            -1.0,
+            f64::NAN,
+            u64::MAX as f64,
+        ] {
+            assert!(t.observe(&scrape(invalid)).adjusted.counters.is_empty());
+            assert!(!t.counters_reset);
+        }
+        t.observe(&scrape(120.0));
+        assert!(t.counters_reset);
+    }
+
+    #[test]
+    fn late_token_counters_survive_gaps_but_not_a_restart() {
+        let mut t = WarmupTracker::new(0, TRIGGER_COUNT_KEY);
+        let prompt = "vllm_prompt_tokens_total";
+        let generated = "vllm_generation_tokens_total";
+        t.observe(&metrics(&[(TRIGGER_COUNT_KEY, 1.0)], &[], &[]));
+        t.observe(&metrics(&[(prompt, 50.0), (generated, 20.0)], &[], &[]));
+        t.observe(&metrics(&[], &[], &[]));
+        t.observe(&metrics(&[(generated, 10.0)], &[], &[]));
+        assert!(t.counters_reset);
+        // The prompt counter was absent at reset; its return isn't a second restart.
+        t.observe(&metrics(&[(prompt, 5.0)], &[], &[]));
+        assert!(!t.counters_reset);
+    }
+
+    #[test]
+    fn restart_after_idle_attach_rebaselines_even_if_only_tokens_drop() {
+        let mut t = WarmupTracker::new(0, TRIGGER_COUNT_KEY);
+        let scrape = |tokens| metrics(&[(TRIGGER_COUNT_KEY, 0.0), ("tokens", tokens)], &[], &[]);
+        assert!(t.observe(&scrape(0.0)).just_transitioned);
+        assert_eq!(t.observe(&scrape(100.0)).adjusted.counters["tokens"], 100.0);
+        assert!(t.observe(&scrape(5.0)).warming_up);
+        assert!(t.observe(&scrape(10.0)).just_transitioned);
+        assert_eq!(t.observe(&scrape(13.0)).adjusted.counters["tokens"], 3.0);
     }
 
     #[test]
