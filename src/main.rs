@@ -20,6 +20,7 @@ use engines::{ApiKeyResolver, EngineOverride, EngineType};
 use std::process::ExitCode;
 use std::sync::Arc;
 use tokio::sync::{broadcast, Mutex, RwLock};
+use tokio::task::JoinHandle;
 
 /// Default directory for mutable state.
 ///
@@ -97,7 +98,13 @@ struct RunArgs {
     bind: String,
 
     /// Metrics polling interval in milliseconds
-    #[arg(long, env = "SPARK_DASHBOARD_POLL_INTERVAL", default_value_t = 1000)]
+    #[arg(
+        long,
+        env = "SPARK_DASHBOARD_POLL_INTERVAL",
+        default_value_t = 1000,
+        // tokio::time::interval panics on a zero period.
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
     poll_interval: u64,
 
     /// Directory holding mutable state, currently the dashboard configuration
@@ -240,7 +247,24 @@ struct RunArgs {
     #[arg(long, env = "SPARK_DASHBOARD_PROVIDER_API_KEY")]
     provider_api_key: Option<String>,
 
-    /// Enable the experimental log viewer at /ws/logs (Linux only).
+    #[command(flatten)]
+    routes: RouterOptions,
+}
+
+#[derive(Args, Debug, Default)]
+struct RouterOptions {
+    /// Serve only health, export status and version. Does not enable HEC.
+    #[arg(
+        long,
+        env = "SPARK_DASHBOARD_EXPORT_ONLY",
+        value_parser = clap::builder::BoolishValueParser::new(),
+        num_args = 0..=1,
+        default_value_t = false,
+        default_missing_value = "true"
+    )]
+    export_only: bool,
+
+    /// Enable container logs for HEC and, outside export-only mode, /ws/logs (Linux only).
     ///
     /// When set, the dashboard streams container logs from the Docker daemon
     /// using the bollard API. This is opt-in because engine logs can contain
@@ -258,6 +282,21 @@ struct RunArgs {
         default_missing_value = "true"
     )]
     enable_log_viewer: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl RouterOptions {
+    fn log_viewer_startup(&self) {
+        if self.export_only {
+            tracing::info!(
+                "Export-only mode: /ws/logs disabled; container logs will be forwarded to HEC when configured"
+            );
+        } else {
+            tracing::info!(
+                "Log viewer enabled at /ws/logs - unauthenticated, container logs are exposed"
+            );
+        }
+    }
 }
 
 fn main() -> ExitCode {
@@ -396,7 +435,7 @@ async fn run_server_inner(args: RunArgs) -> Result<(), Box<dyn std::error::Error
 
     // Spawn engine collector loop as separate tokio task (Research Pitfall 7:
     // separate task so slow engine API calls don't block hardware metrics)
-    tokio::spawn(engines::engine_collector_loop(
+    let engine_task = tokio::spawn(engines::engine_collector_loop(
         engine_state.clone(),
         overrides,
         api_keys,
@@ -416,7 +455,7 @@ async fn run_server_inner(args: RunArgs) -> Result<(), Box<dyn std::error::Error
         Arc::new(RwLock::new(gpus::load_disabled(&gpu_monitor_path).await));
     let gpu_inventory: gpus::SharedGpuInventory =
         Arc::new(RwLock::new(gpus::GpuInventory::default()));
-    tokio::spawn(metrics::metrics_collector(
+    let metrics_task = tokio::spawn(metrics::metrics_collector(
         tx.clone(),
         args.poll_interval,
         args.gpu_index,
@@ -426,14 +465,12 @@ async fn run_server_inner(args: RunArgs) -> Result<(), Box<dyn std::error::Error
         gpu_inventory.clone(),
     ));
 
-    // Enable the log viewer if the opt-in flag was passed (Linux only).
-    // This registers /ws/logs in the router; nothing is exposed by default.
+    // HEC forwarding also needs the shared engine state, even when export-only
+    // mode prevents the router from registering /ws/logs.
     #[cfg(target_os = "linux")]
-    if args.enable_log_viewer {
+    if args.routes.enable_log_viewer {
         logs::enable_log_viewer(engine_state.clone());
-        tracing::info!(
-            "Log viewer enabled at /ws/logs - unauthenticated, container logs are exposed"
-        );
+        args.routes.log_viewer_startup();
     }
 
     // Persistence is always on: writing one small document is not the kind of
@@ -484,7 +521,7 @@ async fn run_server_inner(args: RunArgs) -> Result<(), Box<dyn std::error::Error
         Arc::new(Mutex::new(hec::ExportStatus::disabled()));
     let hec_rx = tx.subscribe();
     let hostname = sysinfo::System::host_name().unwrap_or_else(|| "unknown".to_string());
-    tokio::spawn(hec::run_exporter(
+    let hec_task = tokio::spawn(hec::run_exporter(
         hec_rx,
         hec_config.clone(),
         hec_path.clone(),
@@ -495,10 +532,10 @@ async fn run_server_inner(args: RunArgs) -> Result<(), Box<dyn std::error::Error
     ));
 
     // Engine container logs → HEC: only when the log viewer flag is set
-    // (Linux only). The document's `export.hec` target is read live per
+    // (Linux only). The shared HEC target is read live per
     // tick, so the same enable/disable path as the metrics exporter applies.
     #[cfg(target_os = "linux")]
-    if args.enable_log_viewer {
+    if logs::is_log_viewer_enabled() {
         tokio::spawn(logs::run_log_exporter(
             hec_config.clone(),
             hostname.clone(),
@@ -549,7 +586,7 @@ async fn run_server_inner(args: RunArgs) -> Result<(), Box<dyn std::error::Error
         ));
     }
 
-    let app = server::create_router(server::AppState {
+    let state = server::AppState {
         metrics_tx: tx,
         config,
         hec_config,
@@ -568,15 +605,43 @@ async fn run_server_inner(args: RunArgs) -> Result<(), Box<dyn std::error::Error
         sink_paths,
         local_status,
         hostname,
-    });
+    };
+    let app = server::build_router(state, args.routes);
 
     let addr = format!("{}:{}", args.bind, args.port);
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     tracing::info!("Spark Dashboard running at http://{}", addr);
 
-    axum::serve(listener, app).await?;
+    supervise(
+        axum::serve(listener, app),
+        engine_task,
+        metrics_task,
+        hec_task,
+    )
+    .await
+}
 
-    Ok(())
+async fn supervise(
+    server: impl std::future::IntoFuture<Output = std::io::Result<()>>,
+    engine_task: JoinHandle<()>,
+    metrics_task: JoinHandle<()>,
+    hec_task: JoinHandle<()>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // Don't leave /healthz green while /ws goes silent or serves stale data.
+    // Exit non-zero so the service manager can restart the dashboard.
+    let (task, result) = tokio::select! {
+        served = server => return Ok(served?),
+        result = engine_task => ("engine collector", result),
+        result = metrics_task => ("metrics collector", result),
+        // The exporter returns normally when the broadcast closes. In that
+        // case disable this branch and keep waiting for the server/collectors.
+        Err(err) = hec_task => ("HEC exporter", Err(err)),
+    };
+    let reason = match result {
+        Ok(()) => "returned".to_string(),
+        Err(err) => err.to_string(),
+    };
+    Err(format!("{task} task ended ({reason}), exiting").into())
 }
 
 /// Map a `--engine` value to an engine type. Case-insensitive, and tolerant of
@@ -613,7 +678,7 @@ mod tests {
             .run
     }
 
-    fn with_env_vars(vars: &[(&str, &str)], f: impl FnOnce()) {
+    pub(crate) fn with_env_vars<T>(vars: &[(&str, &str)], f: impl FnOnce() -> T) -> T {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let saved: Vec<_> = vars
             .iter()
@@ -630,8 +695,64 @@ mod tests {
                 None => std::env::remove_var(key),
             }
         }
-        if let Err(panic) = result {
-            std::panic::resume_unwind(panic);
+        match result {
+            Ok(value) => value,
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn export_only_startup_distinguishes_log_forwarding_from_websocket_exposure() {
+        use std::io::{Read, Seek};
+
+        for export_only in [true, false] {
+            let routes = RouterOptions {
+                export_only,
+                enable_log_viewer: true,
+            };
+            let mut file = tempfile::tempfile().unwrap();
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(file.try_clone().unwrap())
+                .finish();
+            tracing::subscriber::with_default(subscriber, || routes.log_viewer_startup());
+            file.rewind().unwrap();
+            let mut output = String::new();
+            file.read_to_string(&mut output).unwrap();
+            if export_only {
+                assert!(
+                    output.contains("/ws/logs disabled") && output.contains("HEC"),
+                    "{output}"
+                );
+                assert!(!output.contains("logs are exposed"), "{output}");
+            } else {
+                assert!(
+                    output.contains("enabled at /ws/logs") && output.contains("unauthenticated"),
+                    "{output}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn export_only_cli_precedes_environment() {
+        with_env_vars(&[("SPARK_DASHBOARD_EXPORT_ONLY", "false")], || {
+            assert!(parse(&["--export-only"]).routes.export_only);
+        });
+        with_env_vars(&[("SPARK_DASHBOARD_EXPORT_ONLY", "true")], || {
+            assert!(!parse(&["--export-only=false"]).routes.export_only);
+        });
+    }
+
+    #[test]
+    fn export_only_rejects_invalid_env_before_startup() {
+        for value in ["truee", "", "2"] {
+            with_env_vars(&[("SPARK_DASHBOARD_EXPORT_ONLY", value)], || {
+                let Err(err) = Cli::try_parse_from(["spark-dashboard"]) else {
+                    panic!("invalid export-only setting {value:?} was accepted");
+                };
+                assert!(err.to_string().contains("--export-only"), "{err}");
+            });
         }
     }
 
@@ -743,6 +864,83 @@ mod tests {
                 (EngineType::LlamaCpp, "http://127.0.0.1:8081".to_string()),
             ]
         );
+    }
+
+    async fn supervision_error(
+        engine: JoinHandle<()>,
+        metrics: JoinHandle<()>,
+        hec: JoinHandle<()>,
+    ) -> String {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            supervise(std::future::pending(), engine, metrics, hec),
+        )
+        .await
+        .expect("a dead task must stop the server")
+        .unwrap_err()
+        .to_string()
+    }
+
+    fn idle_task() -> JoinHandle<()> {
+        tokio::spawn(std::future::pending())
+    }
+
+    #[tokio::test]
+    async fn supervision_reports_collector_return_and_panic() {
+        let err = supervision_error(tokio::spawn(async {}), idle_task(), idle_task()).await;
+        assert!(
+            err.contains("engine collector") && err.contains("returned"),
+            "{err}"
+        );
+
+        let metrics = tokio::spawn(async { panic!("collector fault") });
+        let err = supervision_error(idle_task(), metrics, idle_task()).await;
+        assert!(
+            err.contains("metrics collector") && err.contains("panicked"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn supervision_reports_hec_panic() {
+        let hec = tokio::spawn(async { panic!("exporter fault") });
+        let err = supervision_error(idle_task(), idle_task(), hec).await;
+        assert!(
+            err.contains("HEC exporter") && err.contains("panicked"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn supervision_allows_clean_hec_shutdown() {
+        let (done, closed) = tokio::sync::oneshot::channel();
+        let hec = tokio::spawn(async move { done.send(()).unwrap() });
+        let server = async {
+            closed.await.unwrap();
+            tokio::task::yield_now().await;
+            Ok(())
+        };
+        supervise(server, idle_task(), idle_task(), hec)
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn poll_interval_rejects_zero_flag() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let err = Cli::try_parse_from(["spark-dashboard", "--poll-interval", "0"])
+            .expect_err("zero poll interval must not reach the collector");
+        assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+        assert_eq!(parse(&["--poll-interval", "1"]).poll_interval, 1);
+    }
+
+    #[test]
+    fn poll_interval_rejects_zero_env_unless_overridden() {
+        with_env_vars(&[("SPARK_DASHBOARD_POLL_INTERVAL", "0")], || {
+            let err = Cli::try_parse_from(["spark-dashboard"]).expect_err("zero must fail");
+            assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+            assert_eq!(parse(&["--poll-interval", "250"]).poll_interval, 250);
+        });
     }
 
     #[test]

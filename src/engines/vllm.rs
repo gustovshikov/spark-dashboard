@@ -23,6 +23,7 @@ pub struct VllmAdapter {
     /// The endpoint, and the bearer token of an auth-gated deployment
     /// (vLLM `--api-key`), applied to every engine request.
     http: EngineHttp,
+    last_scrape_warning: Mutex<Option<Instant>>,
     /// Model identity: `/v1/models`, the command-line hint, HF enrichment.
     model: ModelResolver,
     /// Generation tokens/s and its running average, from the
@@ -41,6 +42,20 @@ pub struct VllmAdapter {
 }
 
 impl VllmAdapter {
+    // Never log reqwest errors, endpoints or response text: they can contain secrets.
+    async fn scrape_failed(
+        &self,
+        reason: &'static str,
+        status: Option<u16>,
+    ) -> Option<EngineMetrics> {
+        let mut last = self.last_scrape_warning.lock().await;
+        if last.is_none_or(|at| at.elapsed().as_secs() >= 60) {
+            *last = Some(Instant::now());
+            tracing::warn!(reason, status, "vLLM metrics scrape failed");
+        }
+        None
+    }
+
     pub fn new(
         client: reqwest::Client,
         endpoint: String,
@@ -49,6 +64,7 @@ impl VllmAdapter {
     ) -> Self {
         Self {
             http: EngineHttp::new(client, endpoint, api_key),
+            last_scrape_warning: Mutex::default(),
             model: ModelResolver::new(served_model),
             gen_rate: Mutex::default(),
             prompt_rate: Mutex::default(),
@@ -63,6 +79,14 @@ impl VllmAdapter {
 
 #[async_trait]
 impl EngineAdapter for VllmAdapter {
+    fn reset_launch(&mut self) {
+        self.gen_rate = Mutex::default();
+        self.prompt_rate = Mutex::default();
+        self.model.reset_launch();
+        self.warmup.get_mut().reset_launch();
+        self.prev_spec_decode = Mutex::default();
+    }
+
     fn engine_type(&self) -> EngineType {
         EngineType::Vllm
     }
@@ -88,18 +112,28 @@ impl EngineAdapter for VllmAdapter {
         self.model.resolve(&self.http).await
     }
 
-    async fn get_metrics(&self) -> Option<EngineMetrics> {
-        let body = self
-            .http
-            .get("/metrics")
-            .send()
-            .await
-            .ok()?
-            .text()
-            .await
-            .ok()?;
+    async fn counters_reset(&self) -> bool {
+        self.warmup.lock().await.counters_reset
+    }
 
-        let raw = parse_prometheus_text(&body)?;
+    async fn get_metrics(&self) -> Option<EngineMetrics> {
+        let response = match self.http.get("/metrics").send().await {
+            Ok(response) => response,
+            Err(e) if e.is_timeout() => return self.scrape_failed("timeout", None).await,
+            Err(_) => return self.scrape_failed("request", None).await,
+        };
+        let status = response.status();
+        if !status.is_success() {
+            return self
+                .scrape_failed("HTTP status", Some(status.as_u16()))
+                .await;
+        }
+        let Ok(body) = response.text().await else {
+            return self.scrape_failed("response body", None).await;
+        };
+        let Some(raw) = parse_prometheus_text(&body) else {
+            return self.scrape_failed("parse", None).await;
+        };
 
         // Run the parsed metrics through the warmup tracker. While warming, the
         // tracker hands back gauges and counters as-is so pass-through fields
@@ -158,18 +192,15 @@ impl EngineAdapter for VllmAdapter {
         // absolute lifetime request count, not the post-baseline delta. Read
         // from `raw` so the value stays continuous across the warmup→active
         // transition rather than snapping back to zero.
-        let total_requests = raw
-            .counters
-            .get("vllm_time_to_first_token_seconds_count")
-            .map(|&c| c as u64);
+        let total_requests = raw.lifetime_total("vllm_time_to_first_token_seconds_count");
 
         // Cumulative token totals are pass-through display fields too: read
         // the absolute values from `raw` (engine lifetime), not the
         // baseline-subtracted `parsed`, so a dashboard attach does not reset
         // what the engine has already processed. Same pattern as
         // `total_requests`.
-        let lifetime_prompt_tokens = raw.counters.get("vllm_prompt_tokens_total");
-        let lifetime_generation_tokens = raw.counters.get("vllm_generation_tokens_total");
+        let total_prompt_tokens = raw.lifetime_total("vllm_prompt_tokens_total");
+        let total_generation_tokens = raw.lifetime_total("vllm_generation_tokens_total");
 
         // Per-request avg TPS from time_per_output_token histogram: 1 / avg_TPOT
         // v1: vllm_request_time_per_output_token_seconds, v0.6: vllm_time_per_output_token_seconds
@@ -246,10 +277,7 @@ impl EngineAdapter for VllmAdapter {
         // Cumulative prefix-cache queries — pass-through lifetime counter, the
         // volume the hit rate is derived from. Mirrors total_*_tokens: shown
         // raw and ungated by warmup so it stays continuous.
-        let prefix_cache_queries_total = parsed
-            .counters
-            .get("vllm_prefix_cache_queries_total")
-            .map(|&q| q as u64);
+        let prefix_cache_queries_total = raw.lifetime_total("vllm_prefix_cache_queries_total");
 
         // Average queue wait time (from histogram)
         let queue_time_ms = mean_ms(
@@ -259,10 +287,7 @@ impl EngineAdapter for VllmAdapter {
 
         // Total preemptions — pass-through display field, read absolute value
         // from `raw` so the lifetime count stays continuous across baselining.
-        let preemptions_total = raw
-            .counters
-            .get("vllm_num_preemptions_total")
-            .map(|v| *v as u64);
+        let preemptions_total = raw.lifetime_total("vllm_num_preemptions_total");
 
         // Speculative decoding. vLLM only emits these counters when the served
         // model has speculative decoding configured, so their presence is the
@@ -272,21 +297,20 @@ impl EngineAdapter for VllmAdapter {
         // vLLM's prometheus_client appends `_total` to counter names, so try the
         // `_total` key first and fall back to the bare logical name.
         let spec_counter = |name: &str| -> Option<f64> {
-            raw.counters
-                .get(&format!("vllm_spec_decode_{name}_total"))
-                .or_else(|| raw.counters.get(&format!("vllm_spec_decode_{name}")))
-                .copied()
+            let total = format!("vllm_spec_decode_{name}_total");
+            if raw.counters.contains_key(&total) {
+                raw.lifetime_counter(&total)
+            } else {
+                raw.lifetime_counter(&format!("vllm_spec_decode_{name}"))
+            }
         };
         let spec_draft = spec_counter("num_draft_tokens");
         let spec_accepted = spec_counter("num_accepted_tokens");
         let spec_drafts = spec_counter("num_drafts");
 
-        // Prometheus counters are non-negative by spec; clamp before the lossy
-        // f64->u64 cast so a malformed/negative sample can never wrap to a huge
-        // value (same boundary as `preemptions_total` / `total_requests`).
-        let spec_decode_draft_tokens_total = spec_draft.map(|v| v.max(0.0) as u64);
-        let spec_decode_accepted_tokens_total = spec_accepted.map(|v| v.max(0.0) as u64);
-        let spec_decode_drafts_total = spec_drafts.map(|v| v.max(0.0) as u64);
+        let spec_decode_draft_tokens_total = spec_draft.map(|v| v as u64);
+        let spec_decode_accepted_tokens_total = spec_accepted.map(|v| v as u64);
+        let spec_decode_drafts_total = spec_drafts.map(|v| v as u64);
 
         // Lifetime token acceptance rate (TAR) = accepted / draft * 100.
         let spec_decode_acceptance_rate = spec_acceptance_rate(spec_accepted, spec_draft);
@@ -395,8 +419,8 @@ impl EngineAdapter for VllmAdapter {
             queue_time_ms: if blank { None } else { queue_time_ms },
             inter_token_latency_ms: if blank { None } else { inter_token_latency_ms },
             preemptions_total,
-            total_prompt_tokens: lifetime_prompt_tokens.map(|&v| v as u64),
-            total_generation_tokens: lifetime_generation_tokens.map(|&v| v as u64),
+            total_prompt_tokens,
+            total_generation_tokens,
             prefix_cache_queries_total,
             avg_batch_size: if blank { None } else { avg_batch_size },
             ttft_percentiles: if blank { None } else { ttft_percentiles },
@@ -735,9 +759,8 @@ vllm:generation_tokens_total 7890123.0
         assert_eq!(gen, Some(7_890_123));
     }
 
-    /// `prefix_cache_queries_total` is a pass-through lifetime counter read
-    /// off `parsed.counters` and cast f64 -> u64 (same boundary as the token
-    /// totals, ungated by warmup). Assert it propagates from the metrics body.
+    /// Verify the parser preserves the prefix-query counter. The adapter
+    /// test below checks the lifetime value across the warmup transition.
     #[test]
     fn prefix_cache_queries_roundtrip_from_metrics_body() {
         let body = "\
@@ -834,11 +857,13 @@ vllm:generation_tokens_total 42.0
 vllm:time_to_first_token_seconds_count 0.0
 vllm:prompt_tokens_total 100.0
 vllm:generation_tokens_total 50.0
+vllm:prefix_cache_queries_total 80.0
 ";
             const STEADY: &str = "\
 vllm:time_to_first_token_seconds_count 1.0
 vllm:prompt_tokens_total 200.0
 vllm:generation_tokens_total 150.0
+vllm:prefix_cache_queries_total 175.0
 ";
             if polls.fetch_add(1, Ordering::SeqCst) == 0 {
                 WARMUP.to_string()
@@ -862,6 +887,7 @@ vllm:generation_tokens_total 150.0
         let first = adapter.get_metrics().await.expect("first poll");
         assert!(first.warming_up);
         assert_eq!(first.total_generation_tokens, Some(50));
+        assert_eq!(first.prefix_cache_queries_total, Some(80));
 
         let second = adapter.get_metrics().await.expect("second poll");
         assert!(!second.warming_up);
@@ -869,6 +895,110 @@ vllm:generation_tokens_total 150.0
         // the warmup-adjusted counters would yield.
         assert_eq!(second.total_prompt_tokens, Some(200));
         assert_eq!(second.total_generation_tokens, Some(150));
+        assert_eq!(second.prefix_cache_queries_total, Some(175));
+    }
+
+    #[tokio::test]
+    async fn invalid_lifetime_counters_and_missing_samples_are_not_zero() {
+        use super::super::test_server::TestServer;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let poll = AtomicUsize::new(0);
+        let server = TestServer::start(move |_| {
+            let sample =
+                ["-1", "NaN", "+Inf", "-Inf", "1e30", "", "0"][poll.fetch_add(1, Ordering::SeqCst)];
+            let mut body = "vllm:num_requests_running 1\n".to_string();
+            if !sample.is_empty() {
+                for key in [
+                    "time_to_first_token_seconds_count",
+                    "prompt_tokens_total",
+                    "generation_tokens_total",
+                    "prefix_cache_queries_total",
+                    "num_preemptions_total",
+                    "spec_decode_num_draft_tokens_total",
+                    "spec_decode_num_accepted_tokens_total",
+                    "spec_decode_num_drafts_total",
+                ] {
+                    body.push_str(&format!("vllm:{key} {sample}\n"));
+                }
+            }
+            (200, body)
+        })
+        .await;
+        let adapter = VllmAdapter::new(reqwest::Client::new(), server.url.clone(), None, None);
+        for expected in [None, None, None, None, None, None, Some(0)] {
+            let m = adapter.get_metrics().await.unwrap();
+            assert_eq!(m.total_requests, expected);
+            assert_eq!(m.total_prompt_tokens, expected);
+            assert_eq!(m.total_generation_tokens, expected);
+            assert_eq!(m.prefix_cache_queries_total, expected);
+            assert_eq!(m.preemptions_total, expected);
+            assert_eq!(m.spec_decode_draft_tokens_total, expected);
+            assert_eq!(m.spec_decode_accepted_tokens_total, expected);
+            assert_eq!(m.spec_decode_drafts_total, expected);
+            assert_eq!(m.spec_decode_acceptance_rate, None);
+            assert_eq!(m.spec_decode_mean_acceptance_length, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_scrape_does_not_change_the_last_valid_counters() {
+        use super::super::test_server::TestServer;
+        use std::io::{Read, Seek};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut log = tempfile::tempfile().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(log.try_clone().unwrap())
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let poll = AtomicUsize::new(0);
+        let server = TestServer::start(move |_| {
+            let replies = [(200, 100), (200, 150), (503, 0), (503, 0), (200, 120)];
+            let (status, tokens) = replies[poll.fetch_add(1, Ordering::SeqCst)];
+            (status, format!("vllm:generation_tokens_total {tokens}\n"))
+        })
+        .await;
+        let adapter = VllmAdapter::new(
+            reqwest::Client::new(),
+            server.url.clone(),
+            None,
+            Some("test-credential".into()),
+        );
+        for expected in [100, 150] {
+            let metrics = adapter.get_metrics().await.unwrap();
+            assert_eq!(metrics.total_generation_tokens, Some(expected));
+            assert!(!adapter.counters_reset().await);
+        }
+        // Even a parseable error body must not cause or hide a restart.
+        for _ in 0..2 {
+            assert!(adapter.get_metrics().await.is_none());
+            assert!(!adapter.counters_reset().await);
+        }
+        assert_eq!(server.requests().len(), 4);
+        assert_eq!(
+            server.requests()[2].authorization.as_deref(),
+            Some("Bearer test-credential")
+        );
+        log.rewind().unwrap();
+        let mut output = String::new();
+        log.read_to_string(&mut output).unwrap();
+        assert_eq!(output.matches("vLLM metrics scrape failed").count(), 1);
+        assert!(output.contains("503"));
+        for private in [
+            &server.url[..],
+            "vllm:generation_tokens_total",
+            "test-credential",
+        ] {
+            assert!(!output.contains(private));
+        }
+
+        let restarted = adapter.get_metrics().await.unwrap();
+        assert_eq!(restarted.total_generation_tokens, Some(120));
+        assert!(adapter.counters_reset().await);
+        assert_eq!(restarted.tokens_per_sec, None);
     }
 
     /// Under data parallelism vLLM labels each engine core's series

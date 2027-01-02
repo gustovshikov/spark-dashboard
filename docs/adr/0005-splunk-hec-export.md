@@ -103,7 +103,7 @@ event when no engine reports metrics.)
   average, and a `sum()` of a host metric is a query mistake, not a data
   defect. Both stay queryable in the Metrics data model
   (`metric_name="gpu0.utilization_pct"`, `inference_engine=vllm`).
-- **Every exported number is an integer**, in the unit its field already
+- **Existing measurements default to integers**, in the unit each field already
   names: `*_pct` is whole percent, `*_ms` whole milliseconds, `*_bytes` and the
   engine counters were always whole. Splunk stores raw event text, so a
   `254.392` costs bytes on every event and then forces a `round()` into every
@@ -111,7 +111,19 @@ event when no engine reports metrics.)
   decision the host can make once. The rounding happens at the export boundary
   (`integer_metric_value` in `src/hec.rs`), values keep their field names and
   units, and a non-finite value (an engine serving `NaN`) stays `null` rather
-  than being rounded into a fabricated zero.
+  than being rounded into a fabricated zero. `SPARK_DASHBOARD_HEC_PRECISE=1`
+  retains up to three decimal places for HEC samples. New `window_tokens_per_sec`
+  and `window_prompt_tokens_per_sec` always use this precision: their inputs are
+  cumulative counter deltas and the elapsed time between engine reads at adjacent
+  export ticks. The interval comes from the collector's monotonic clock, not
+  the host timestamp. Window rates include warmup activity in the raw totals;
+  the adapter's own rates can still be absent while it establishes a baseline.
+  Repeated polls and a change of launch suppress both window and fallback rates.
+  Local sinks do not calculate export windows. The shared host field list also
+  adds available swap totals, swap usage, memory pressure and speculative draft
+  rounds (`spec_decode_drafts_total`) to SQLite history as well as HEC.
+  Memory pressure (`some avg10`, percent) retains up to three decimal places
+  even without precise mode; unsupported readings are absent, not zero.
 - **gpu_events** (XID faults, power/thermal) are **not** metrics: they go as
   JSON events to a separate conventional index (`events_index` config field,
   default `main` — a metrics-type index cannot mix events and metrics).
@@ -177,7 +189,8 @@ Decisions inside this:
   constant, not a config field).
 - **Fail-open**: if an engine's `/metrics` scrape is broken (counts unknown),
   treat it as active. A scrape error must never silently stop the export.
-- While idle: **nothing enters the export queue** — metrics snapshots are
+- `SPARK_DASHBOARD_HEC_INCLUDE_IDLE=1` bypasses the idle gate for HEC samples.
+  By default, idle metrics snapshots are
   dropped before queueing, so there is no "held zero data" and nothing is sent
   retroactively when a job starts. The silent gap in the index is the record
   of idleness. Resume is immediate on the first active tick.

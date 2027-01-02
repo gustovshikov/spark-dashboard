@@ -186,6 +186,15 @@ fn spec_acceptance(parsed: &ParsedMetrics) -> Option<(f64, Option<f64>)> {
 
 #[async_trait]
 impl EngineAdapter for SglangAdapter {
+    fn reset_launch(&mut self) {
+        self.gen_rate = Mutex::default();
+        self.prompt_rate = Mutex::default();
+        self.model.reset_launch();
+        self.warmup.get_mut().reset_launch();
+        self.drafter = Mutex::default();
+        self.metrics_off = AtomicBool::new(false);
+    }
+
     fn engine_type(&self) -> EngineType {
         EngineType::Sglang
     }
@@ -238,6 +247,10 @@ impl EngineAdapter for SglangAdapter {
 
     async fn get_model_info(&self) -> ModelResolution {
         self.model.resolve(&self.http).await
+    }
+
+    async fn counters_reset(&self) -> bool {
+        self.warmup.lock().await.counters_reset
     }
 
     async fn get_metrics(&self) -> Option<EngineMetrics> {
@@ -387,10 +400,7 @@ fn engine_metrics(
     // token. The same pass-through lifetime display the vLLM adapter
     // derives from the same quantity; read from `raw` so it does not drop
     // to zero at the warmup baseline.
-    let total_requests = raw
-        .counters
-        .get("sglang_time_to_first_token_seconds_count")
-        .map(|&v| v as u64);
+    let total_requests = raw.lifetime_total("sglang_time_to_first_token_seconds_count");
 
     // Per-request prefill throughput: prompt tokens per second of TTFT.
     // Same shape as the vLLM adapter's approximation.
@@ -412,7 +422,8 @@ fn engine_metrics(
         (Some(h), Some(q)) if q > 0.0 => Some((h / q) * 100.0),
         _ => None,
     };
-    let prefix_cache_queries_total = counter("sglang_prompt_tokens_total").map(|v| v as u64);
+    // Query volume is a lifetime total; only the hit rate uses deltas.
+    let total_prompt_tokens = raw.lifetime_total("sglang_prompt_tokens_total");
 
     // Speculative decoding. SGLang exposes acceptance as gauges
     // (`spec_accept_rate` is the accepted/drafted ratio of recent verify
@@ -449,14 +460,12 @@ fn engine_metrics(
     // runs one, that absence is a count of zero — the same "configured,
     // nothing drafted yet" a vLLM drafter reports with its counters at zero.
     // Read absolute, as vLLM's spec counters are.
-    let spec_decode_drafts_total = match (
-        raw.counters.get("sglang_spec_verify_calls_total").copied(),
-        drafter,
-    ) {
-        (_, Some(false)) => None,
-        (Some(rounds), _) => Some(rounds.max(0.0) as u64),
-        (None, Some(true)) => Some(0),
-        (None, None) => None,
+    let rounds = "sglang_spec_verify_calls_total";
+    let spec_decode_drafts_total = match drafter {
+        Some(false) => None,
+        // Only absence means zero; an invalid observation is a gap.
+        Some(true) if !raw.counters.contains_key(rounds) => Some(0),
+        _ => raw.lifetime_total(rounds),
     };
 
     // Percentiles, goodput and shipped buckets from the request-level
@@ -511,9 +520,9 @@ fn engine_metrics(
         queue_time_ms: if blank { None } else { queue_time_ms },
         inter_token_latency_ms: if blank { None } else { inter_token_latency_ms },
         preemptions_total: None,
-        total_prompt_tokens: counter("sglang_prompt_tokens_total").map(|v| v as u64),
-        total_generation_tokens: counter("sglang_generation_tokens_total").map(|v| v as u64),
-        prefix_cache_queries_total,
+        total_prompt_tokens,
+        total_generation_tokens: raw.lifetime_total("sglang_generation_tokens_total"),
+        prefix_cache_queries_total: total_prompt_tokens,
         avg_batch_size: None,
         ttft_percentiles: if blank { None } else { ttft_percentiles },
         itl_percentiles: if blank { None } else { itl_percentiles },
@@ -563,6 +572,32 @@ mod tests {
     /// one that is its own raw reading.
     fn map_unbaselined(parsed: &ParsedMetrics, rates: RateInputs, warming: bool) -> EngineMetrics {
         engine_metrics(parsed, parsed, rates, warming, None)
+    }
+
+    #[test]
+    fn invalid_lifetime_counters_are_gaps_even_with_a_configured_drafter() {
+        for (sample, expected) in [
+            ("-1", None),
+            ("NaN", None),
+            ("+Inf", None),
+            ("-Inf", None),
+            ("1e30", None),
+            ("0", Some(0)),
+        ] {
+            let raw = parse_sglang(&format!(
+                "sglang:time_to_first_token_seconds_count {sample}\n\
+                 sglang:prompt_tokens_total {sample}\n\
+                 sglang:generation_tokens_total {sample}\n\
+                 sglang:spec_verify_calls_total {sample}\n"
+            ))
+            .unwrap();
+            let m = engine_metrics(&raw, &raw, RateInputs::default(), true, Some(true));
+            assert_eq!(m.total_requests, expected, "{sample}");
+            assert_eq!(m.total_prompt_tokens, expected, "{sample}");
+            assert_eq!(m.prefix_cache_queries_total, expected, "{sample}");
+            assert_eq!(m.total_generation_tokens, expected, "{sample}");
+            assert_eq!(m.spec_decode_drafts_total, expected, "{sample}");
+        }
     }
 
     #[test]
@@ -1015,6 +1050,8 @@ sglang:time_to_first_token_seconds_bucket{le=\"+Inf\",role=\"decode\"} 4
              sglang:time_to_first_token_seconds_count{{is_streaming=\"true\"}} {requests}\n\
              # TYPE sglang:generation_tokens_total counter\n\
              sglang:generation_tokens_total{{is_streaming=\"true\"}} {tokens}\n\
+             # TYPE sglang:prompt_tokens_total counter\n\
+             sglang:prompt_tokens_total{{is_streaming=\"true\"}} {requests}\n\
              # TYPE sglang:num_running_reqs gauge\n\
              sglang:num_running_reqs{{tp_rank=\"0\"}} 1.0\n",
             sum = requests as f64 * 0.1,
@@ -1039,6 +1076,9 @@ sglang:time_to_first_token_seconds_bucket{le=\"+Inf\",role=\"decode\"} 4
                 return (404, String::new());
             }
             let n = served.fetch_add(1, Ordering::SeqCst);
+            if n == 3 {
+                return (200, growing_scrape(1, 10));
+            }
             (200, growing_scrape(5 + n, 1000 + 100 * n))
         })
         .await;
@@ -1055,14 +1095,22 @@ sglang:time_to_first_token_seconds_bucket{le=\"+Inf\",role=\"decode\"} 4
         let second = adapter.get_metrics().await.expect("metrics");
         assert!(!second.warming_up, "warmup ends after one request");
         assert_eq!(second.total_requests, Some(6));
+        assert_eq!(second.total_generation_tokens, Some(1100));
+        assert_eq!(second.total_prompt_tokens, Some(6));
+        assert_eq!(second.prefix_cache_queries_total, Some(6));
 
         // Steady state: the delta-derived figures fill in.
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         let third = adapter.get_metrics().await.expect("metrics");
         assert!(!third.warming_up);
         assert_eq!(third.total_requests, Some(7));
+        assert_eq!(third.prefix_cache_queries_total, Some(7));
         assert!(third.tokens_per_sec.is_some_and(|tps| tps > 0.0));
         assert!(third.ttft_ms.is_some_and(|ms| ms > 0.0));
+        assert!(!adapter.counters_reset().await);
+        let restarted = adapter.get_metrics().await.unwrap();
+        assert_eq!(restarted.total_generation_tokens, Some(10));
+        assert!(adapter.counters_reset().await);
     }
 
     /// SGLang's model identity goes through the resolver vLLM uses, so an

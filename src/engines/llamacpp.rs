@@ -244,6 +244,16 @@ fn single_model_groups() -> BTreeSet<MetricGroup> {
 
 #[async_trait]
 impl EngineAdapter for LlamaCppAdapter {
+    fn reset_launch(&mut self) {
+        self.gen_rate = Mutex::default();
+        self.prompt_rate = Mutex::default();
+        lock(&self.warmup).reset_launch();
+        self.generated = Mutex::default();
+        self.prev_spec = Mutex::default();
+        self.learned = Mutex::default();
+        self.metrics_access = Mutex::default();
+    }
+
     fn engine_type(&self) -> EngineType {
         EngineType::LlamaCpp
     }
@@ -325,6 +335,10 @@ impl EngineAdapter for LlamaCppAdapter {
         resolution(answer, self.served_model.as_deref())
     }
 
+    async fn counters_reset(&self) -> bool {
+        lock(&self.warmup).counters_reset
+    }
+
     async fn get_metrics(&self) -> Option<EngineMetrics> {
         // A server that cannot be reached is offline, not off: nothing is
         // latched before it answers.
@@ -362,7 +376,7 @@ impl EngineAdapter for LlamaCppAdapter {
         let generated = {
             let mut prev = lock(&self.generated);
             let now = live_generated(
-                raw.counters.get("llamacpp_tokens_predicted_total").copied(),
+                raw.lifetime_counter("llamacpp_tokens_predicted_total"),
                 slots.map(|s| s.decoded_in_flight),
                 *prev,
             );
@@ -373,15 +387,13 @@ impl EngineAdapter for LlamaCppAdapter {
         };
         let now = Instant::now();
         let (tokens_per_sec, avg_tokens_per_sec) = lock(&self.gen_rate).observe(generated, now);
-        let (prompt_tokens_per_sec, avg_prompt_tokens_per_sec) = lock(&self.prompt_rate).observe(
-            raw.counters.get("llamacpp_prompt_tokens_total").copied(),
-            now,
-        );
+        let (prompt_tokens_per_sec, avg_prompt_tokens_per_sec) = lock(&self.prompt_rate)
+            .observe(raw.lifetime_counter("llamacpp_prompt_tokens_total"), now);
 
         let spec = spec_counters(&raw);
         let spec_live = {
             let mut prev = lock(&self.prev_spec);
-            let now = spec.map(|c| (c.accepted, c.draft));
+            let now = spec.accepted.zip(spec.draft);
             let live = spec_live_acceptance_rate(*prev, now);
             *prev = now;
             live
@@ -757,19 +769,18 @@ fn live_generated(counted: Option<f64>, in_flight: Option<u64>, prev: Option<f64
 /// or without a drafter (all `0` without one).
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct SpecCounters {
-    draft: f64,
-    accepted: f64,
+    draft: Option<f64>,
+    accepted: Option<f64>,
     /// Verification steps — one per draft checked.
-    drafts: f64,
+    drafts: Option<f64>,
 }
 
-fn spec_counters(raw: &ParsedMetrics) -> Option<SpecCounters> {
-    let counter = |name: &str| raw.counters.get(name).copied();
-    Some(SpecCounters {
-        draft: counter("llamacpp_spec_decode_num_draft_tokens_total")?,
-        accepted: counter("llamacpp_spec_decode_num_accepted_tokens_total")?,
-        drafts: counter("llamacpp_spec_decode_num_drafts_total")?,
-    })
+fn spec_counters(raw: &ParsedMetrics) -> SpecCounters {
+    SpecCounters {
+        draft: raw.lifetime_counter("llamacpp_spec_decode_num_draft_tokens_total"),
+        accepted: raw.lifetime_counter("llamacpp_spec_decode_num_accepted_tokens_total"),
+        drafts: raw.lifetime_counter("llamacpp_spec_decode_num_drafts_total"),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -815,7 +826,6 @@ fn engine_metrics(
     spec: SpecInputs,
 ) -> EngineMetrics {
     let counter = |name: &str| parsed.counters.get(name).copied();
-    let lifetime = |name: &str| raw.counters.get(name).map(|&v| v.max(0.0) as u64);
     let requests = |name: &str| parsed.gauge_sum(name).map(|v| v.max(0.0) as u64);
     let blank = warming_up;
 
@@ -827,11 +837,13 @@ fn engine_metrics(
     // The three spec counters are served with or without a drafter, all `0`
     // without one, so a zero reading means "not speculating" unless `/slots`
     // has said a drafter is configured — then it is "drafted nothing yet".
-    let speculating = spec_counters(raw).filter(|c| {
-        c.draft > 0.0 || c.accepted > 0.0 || c.drafts > 0.0 || spec.drafter == Some(true)
-    });
-    let spec_total =
-        |value: fn(&SpecCounters) -> f64| speculating.map(|c| value(&c).max(0.0) as u64);
+    let counters = spec_counters(raw);
+    let speculating = spec.drafter == Some(true)
+        || [counters.draft, counters.accepted, counters.drafts]
+            .into_iter()
+            .flatten()
+            .any(|v| v > 0.0);
+    let spec_total = |value: Option<f64>| value.filter(|_| speculating).map(|v| v as u64);
 
     EngineMetrics {
         tokens_per_sec: if blank { None } else { rates.tokens_per_sec },
@@ -864,8 +876,8 @@ fn engine_metrics(
         queue_time_ms: None,
         inter_token_latency_ms: if blank { None } else { inter_token_latency_ms },
         preemptions_total: None,
-        total_prompt_tokens: lifetime("llamacpp_prompt_tokens_total"),
-        total_generation_tokens: lifetime("llamacpp_tokens_predicted_total"),
+        total_prompt_tokens: raw.lifetime_total("llamacpp_prompt_tokens_total"),
+        total_generation_tokens: raw.lifetime_total("llamacpp_tokens_predicted_total"),
         prefix_cache_queries_total: None,
         avg_batch_size: None,
         ttft_percentiles: None,
@@ -881,14 +893,15 @@ fn engine_metrics(
         tpot_percentiles: None,
         tpot_goodput_pct: None,
         tpot_buckets: None,
-        spec_decode_draft_tokens_total: spec_total(|c| c.draft),
-        spec_decode_accepted_tokens_total: spec_total(|c| c.accepted),
-        spec_decode_drafts_total: spec_total(|c| c.drafts),
-        spec_decode_acceptance_rate: speculating
-            .and_then(|c| spec_acceptance_rate(Some(c.accepted), Some(c.draft))),
-        spec_decode_acceptance_rate_live: speculating.and(spec.live_rate).filter(|_| !blank),
-        spec_decode_mean_acceptance_length: speculating
-            .and_then(|c| spec_mean_acceptance_length(Some(c.accepted), Some(c.drafts))),
+        spec_decode_draft_tokens_total: spec_total(counters.draft),
+        spec_decode_accepted_tokens_total: spec_total(counters.accepted),
+        spec_decode_drafts_total: spec_total(counters.drafts),
+        spec_decode_acceptance_rate: spec_acceptance_rate(counters.accepted, counters.draft),
+        spec_decode_acceptance_rate_live: spec.live_rate.filter(|_| speculating && !blank),
+        spec_decode_mean_acceptance_length: spec_mean_acceptance_length(
+            counters.accepted,
+            counters.drafts,
+        ),
         warming_up,
     }
 }
@@ -1628,6 +1641,17 @@ mod tests {
     }
 
     #[test]
+    fn partial_spec_counters_keep_valid_pairs() {
+        let text = METRICS_SPEC_DRAFT.replace("num_drafts_total 83", "num_drafts_total -1");
+        let m = map(&text, RateInputs::default(), false, SpecInputs::default());
+        assert_eq!(m.spec_decode_drafts_total, None);
+        assert_eq!(m.spec_decode_draft_tokens_total, Some(244));
+        assert_eq!(m.spec_decode_accepted_tokens_total, Some(238));
+        assert_close(m.spec_decode_acceptance_rate, 238.0 / 244.0 * 100.0);
+        assert_eq!(m.spec_decode_mean_acceptance_length, None);
+    }
+
+    #[test]
     fn a_drafters_counters_fill_the_speculative_decoding_group() {
         let spec = SpecInputs {
             drafter: None,
@@ -1928,6 +1952,50 @@ mod tests {
         assert_eq!(json["model"]["name"], MODEL_PATH);
     }
 
+    #[tokio::test]
+    async fn invalid_lifetime_counters_do_not_poison_live_generation() {
+        let poll = AtomicUsize::new(0);
+        let server = llama_server(move |path| {
+            if path != "/metrics" {
+                return idle(path);
+            }
+            let sample =
+                ["0", "-1", "NaN", "+Inf", "-Inf", "10"][poll.fetch_add(1, Ordering::SeqCst)];
+            (
+                200,
+                format!(
+                    "llamacpp:tokens_predicted_total {sample}\n\
+                 llamacpp:prompt_tokens_total {sample}\n\
+                 llamacpp:spec_decode_num_draft_tokens_total {sample}\n\
+                 llamacpp:spec_decode_num_accepted_tokens_total {sample}\n\
+                 llamacpp:spec_decode_num_drafts_total {sample}\n"
+                ),
+            )
+        })
+        .await;
+        let adapter = adapter(&server.url);
+        let first = adapter.get_metrics().await.unwrap();
+        assert_eq!(first.total_generation_tokens, Some(0));
+        assert_eq!(first.total_prompt_tokens, Some(0));
+        for _ in 0..4 {
+            let m = adapter.get_metrics().await.unwrap();
+            assert_eq!(m.total_generation_tokens, None);
+            assert_eq!(m.total_prompt_tokens, None);
+            assert_eq!(m.spec_decode_draft_tokens_total, None);
+            assert_eq!(m.spec_decode_accepted_tokens_total, None);
+            assert_eq!(m.spec_decode_drafts_total, None);
+            assert_eq!(m.spec_decode_acceptance_rate, None);
+            assert_eq!(m.spec_decode_mean_acceptance_length, None);
+            assert_eq!(m.tokens_per_sec, None);
+        }
+        let next = adapter.get_metrics().await.unwrap();
+        assert_eq!(next.total_generation_tokens, Some(10));
+        assert!(next
+            .tokens_per_sec
+            .is_some_and(|rate| rate.is_finite() && rate > 0.0));
+        assert_eq!(next.spec_decode_acceptance_rate_live, None);
+    }
+
     /// `tokens_predicted_total` moves only when a request finishes, so a
     /// long generation would read 0 tokens/s until it ends. While it runs,
     /// the slots' decoded counts carry the rate; the lifetime counter stays
@@ -1960,6 +2028,31 @@ mod tests {
             "{second:?}"
         );
         assert_eq!(second.total_generation_tokens, Some(0));
+    }
+
+    #[tokio::test]
+    async fn idle_attach_then_restart_refreshes_model_and_resumes_rates() {
+        let tick = Arc::new(AtomicUsize::new(0));
+        let served = tick.clone();
+        let server = llama_server(move |path| match (path, served.load(Ordering::SeqCst)) {
+            ("/metrics", 0 | 2 | 3) => (200, METRICS_ZERO.into()),
+            ("/models", 2..) => (200, MODELS.replace(MODEL_PATH, "new.gguf")),
+            _ => idle(path),
+        })
+        .await;
+        let mut state = EngineState::new(Box::new(adapter(&server.url)), DeploymentMode::Native);
+        for i in 0..5 {
+            tick.store(i, Ordering::SeqCst);
+            let snapshot = state.poll().await;
+            let m = snapshot.metrics.unwrap();
+            assert_eq!(m.warming_up, i == 2);
+            assert!(m.prompt_tokens_per_sec.is_none_or(|rate| rate >= 0.0));
+            if i == 4 {
+                assert!(m.tokens_per_sec.is_some_and(|rate| rate > 0.0));
+            }
+            let expected = if i < 2 { MODEL_PATH } else { "new.gguf" };
+            assert_eq!(snapshot.model.unwrap().name, expected);
+        }
     }
 
     /// The mean ITL is the requests' own: seconds over tokens of the

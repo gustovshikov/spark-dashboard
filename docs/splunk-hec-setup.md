@@ -5,6 +5,11 @@ network path (DNS, TLS, reverse proxy) is wired so that clients — local, on-LA
 remote — all use one stable URL. Written from the as-built setup of this deployment
 (verified 2026-08-18); follow it to reproduce the setup elsewhere.
 
+The `ai-perf` metrics index below is a site-specific example. The current
+packaged views default to `metrics` and `main`. To match this example, run
+`METRICS_INDEX=ai-perf EVENTS_INDEX=main node tools/to-events-mode.js` from
+`Splunk-App/` before packaging. See the [dashboard index settings](../Splunk-App/README.md).
+
 ## Topology (as built)
 
 ```

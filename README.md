@@ -22,7 +22,7 @@ Splunk app with two Dashboard Studio dashboards built for that data
 
 Always from a clone of this repo — there is no crates.io crate, and the
 `spark-dashboard` name there belongs to a different project (requires Rust
-1.95+, a C compiler, Node 20+, and NVIDIA drivers):
+1.95+, a C compiler, Node.js 24 LTS, and NVIDIA drivers):
 
 ```bash
 git clone https://github.com/shiftySenpai/spark-dashboard.git
@@ -324,7 +324,7 @@ clone of this repo, never `cargo install spark-dashboard`.
 
 ```bash
 # On the host, as your normal user. Requires Rust 1.95+, a C compiler (the
-# bundled SQLite needs `cc`), Node 20+/npm, and NVIDIA drivers. The script
+# bundled SQLite needs `cc`), Node.js 24 LTS/npm, and NVIDIA drivers. The script
 # escalates to sudo only for the systemd wiring step (one password prompt).
 git clone https://github.com/shiftySenpai/spark-dashboard.git
 cd spark-dashboard
@@ -354,7 +354,7 @@ Optional overrides live in `/etc/spark-dashboard/config.env` — set
 `SPARK_DASHBOARD_PORT`, `SPARK_DASHBOARD_BIND`, `SPARK_DASHBOARD_POLL_INTERVAL`,
 `SPARK_DASHBOARD_GPU_INDEX`, `SPARK_DASHBOARD_STATE_DIR`,
 `SPARK_DASHBOARD_PROVIDER_API_KEY`, `SPARK_DASHBOARD_HEC` (path to the shared
-HEC config file), `SPARK_DASHBOARD_HEC_INSECURE`, or `RUST_LOG`, then
+HEC config file), `SPARK_DASHBOARD_HEC_INSECURE`, `SPARK_DASHBOARD_EXPORT_ONLY`, or `RUST_LOG`, then
 `sudo systemctl restart spark-dashboard`.
 
 To change the port default itself (currently `3000`), edit `default_value_t`
@@ -409,7 +409,8 @@ spark-dashboard service status
       --engine-url <URL>      Manual engine endpoint (requires --engine) [env: SPARK_DASHBOARD_ENGINE_URL]
       --engine-api-key <KEY>  API key for an endpoint, paired by index with --engine-url [env: SPARK_DASHBOARD_ENGINE_API_KEY]
       --provider-api-key <KEY> Fallback API key for any endpoint [env: SPARK_DASHBOARD_PROVIDER_API_KEY]
-      --enable-log-viewer     Stream engine container logs at /ws/logs (Linux only, off by default) [env: SPARK_DASHBOARD_ENABLE_LOG_VIEWER]
+      --export-only           Serve only health, export status and version (off by default) [env: SPARK_DASHBOARD_EXPORT_ONLY]
+      --enable-log-viewer     Enable container logs (Linux only, off by default) [env: SPARK_DASHBOARD_ENABLE_LOG_VIEWER]
 ```
 
 On multi-GPU hosts, Spark Dashboard monitors all available NVIDIA GPUs by
@@ -693,7 +694,7 @@ panel names the engine (or *All models*) it is showing.
 
 ### Log viewer (`--enable-log-viewer`, Linux only, opt-in)
 
-`--enable-log-viewer` (or the `SPARK_DASHBOARD_ENABLE_LOG_VIEWER=1` env var)
+In normal dashboard mode, `--enable-log-viewer` (or `SPARK_DASHBOARD_ENABLE_LOG_VIEWER=1`)
 registers an extra `/ws/logs` WebSocket endpoint that streams the tracked
 engine container's Docker logs directly to the dashboard, using the bollard
 Docker API (no `docker` CLI or shell required — works in distroless images).
@@ -721,6 +722,9 @@ dashboard knows as engines can be streamed. Per container, one background Docker
 log stream fans out to every panel watching it (same pattern as metrics) and
 stops when the last viewer disconnects. stdout and stderr are line-buffered so
 split frames don't produce partial lines.
+
+In export-only mode, `/ws/logs` stays unavailable even with the flag set.
+The flag still opts in to forwarding container logs to HEC when configured.
 
 When [Splunk HEC export](#splunk-hec-export-opt-in) is configured, the same
 container logs are also forwarded to the `export.hec` target's
@@ -788,7 +792,7 @@ the layout document never carries the token.
     **Metrics index**, which must be a metrics-type index (`datatype = metric`).
     The engine names itself in `inference_engine` and `model` fields, which a
     metrics index indexes as searchable dimensions: `mstats
-    avg(tokens_per_sec) WHERE index=ai-perf AND inference_engine=vllm`.
+    avg(tokens_per_sec) WHERE index=metrics AND inference_engine=vllm`.
     Compact, and what the shipped Splunk dashboards query with `mstats`. A
     standard index accepts these and indexes nothing.
   - **Plain events** — one JSON event per engine into the **Events index**,
@@ -803,13 +807,34 @@ the layout document never carries the token.
 
   GPU faults, engine-model records and the startup record are plain events in
   the Events index in **both** modes.
+- **Headless collector:** `--export-only` or `SPARK_DASHBOARD_EXPORT_ONLY=1`
+  serves only `/healthz`, `/api/export-status` and `/api/version`. Configure
+  HEC first: this restricts routes, not network access, and does not enable HEC
+  or add authentication. Both WebSockets, the UI and configuration APIs are
+  unavailable. The default is off. Boolean values include `1`/`0`, `true`/`false`,
+  `yes`/`no` and `on`/`off` (case-insensitive). The binary rejects invalid
+  values before binding instead of falling back to the full dashboard.
+- **Reverse proxies:** In either mode, preserve the browser's `Host`, including
+  any nondefault port. For HTTP and WebSocket requests with an `Origin`, the
+  server checks the HTTP(S) origin's authority (host and port) against `Host`,
+  not the scheme against the connection. TLS can terminate upstream. Enforce
+  HTTPS at the proxy. Requests without `Origin` are allowed; restrict network
+  access to trusted callers.
 - **Drop while down.** Once the endpoint is unreachable, new snapshots are
   dropped immediately — no unbounded memory growth during an outage, and the
   gap in the index is the outage. GPU events are the exception: they are the
   page-worthy data, buffered (cap 1000, oldest dropped) and flushed on
   recovery.
-- **Idle hosts export nothing.** The silent gap is the record of idleness;
-  GPU events are never idle-gated.
+- **Idle samples are skipped by default.** Set `SPARK_DASHBOARD_HEC_INCLUDE_IDLE=1`
+  to keep a continuous baseline at the cost of more ingestion. GPU events are
+  never idle-gated. `SPARK_DASHBOARD_HEC_PRECISE=1` keeps up to three decimal
+  places instead of rounding existing measurements to integers.
+- **For bursty workloads**, use `window_tokens_per_sec` and
+  `window_prompt_tokens_per_sec` in either HEC format. These use the change in
+  cumulative counters between successive exports divided by the elapsed engine
+  sample time, with up to three decimal places. The first sample, repeated
+  timestamps, missing counters and counter resets yield no corresponding rate.
+  `tokens_per_sec` still describes the latest engine poll.
 - **The version is in Splunk too — once per start.** On the first successful
   contact after startup the exporter writes one `spark_dashboard_startup`
   event to the events index carrying `spark_dashboard_version`, `hostname` and
@@ -864,7 +889,7 @@ topology for reaching HEC from outside the LAN — see
    to both indexes below, in the app context your dashboards will live in.
 3. **Create the indexes.**
    - **Metric events** mode needs a metrics-type index (`datatype = metric`
-     in `indexes.conf`) — the shipped dashboards query `ai-perf`. A standard
+     in `indexes.conf`) — the packaged Metrics view queries `metrics`. A standard
      index *accepts* metric events and indexes nothing: `mstats` over it
      silently returns empty.
    - **Plain events** mode needs only an ordinary index. HEC auto-extracts
@@ -887,7 +912,7 @@ topology for reaching HEC from outside the LAN — see
 
    ```
    sourcetype=spark_dashboard_startup                          # build stamp landed
-   | mstats avg(tokens_per_sec) WHERE index=ai-perf AND inference_engine=vllm
+   | mstats avg(tokens_per_sec) WHERE index=metrics AND inference_engine=vllm
    sourcetype=spark_dashboard | stats avg(tokens_per_sec) by model    # plain-events mode
    ```
 
@@ -895,15 +920,24 @@ topology for reaching HEC from outside the LAN — see
    the header's HEC badge reports the same truth.
 
 **The shipped Splunk app.** `Splunk-App/` is an installable app with two
-Dashboard Studio 3.0 dashboards over this data: **Spark Dashboard** — a
-rebuild of the web UI (`mstats` over the metrics index) — and **Spark
-Dashboard (Events)** (`stats` over plain events), the twin *generated* from
+Dashboard Studio 3.0 dashboards over this data: **Spark Dashboard (Metrics)**
+(`mstats` over the metrics index) and **Spark Dashboard** (`stats` over plain
+events, the default view), the twin *generated* from
 the canonical definition by `Splunk-App/tools/to-events-mode.js` so the two
-cannot drift. Install:
+cannot drift. The packaged views now match the exporter defaults (`metrics`
+for measurements, `main` for plain events and GPU events). **Before upgrading**,
+keep your existing indexes by regenerating the views with their actual names;
+this does not change the exporter or move data. For example:
+
+```bash
+(cd Splunk-App && METRICS_INDEX=ai-perf EVENTS_INDEX=ai-perf-events node tools/to-events-mode.js)
+```
+
+Install the matching app directory or package:
 
 ```bash
 cp -r Splunk-App/app/spark_dashboard $SPLUNK/etc/apps/
-# or upload Splunk-App/spark_dashboard.tgz via Settings → Manage Apps →
+# or package this directory and upload the archive via Settings → Manage Apps →
 # Install app from file — required on supervisor/node-arch builds, where
 # apps dropped into etc/apps/ do not self-register
 $SPLUNK/bin/splunk restart   # conf reload is not sufficient on 10.4 node-arch
@@ -961,7 +995,7 @@ alternatives are in [docs/adr/0007-local-sinks-jsonl-and-sqlite.md](docs/adr/000
 
 ### Prerequisites
 
-- **Local machine** (macOS or Linux): Node.js 20+, npm, rsync, ssh, and a C
+- **Local machine** (macOS or Linux): Node.js 24 LTS, npm, rsync, ssh, and a C
   compiler (`gcc`/`clang`) — the local metric store uses `rusqlite` with
   `bundled`, which compiles SQLite from source
 - **Remote host**: Linux + NVIDIA drivers, Rust 1.95+, SSH access with key-based auth (no password prompts)

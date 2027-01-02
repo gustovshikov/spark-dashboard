@@ -37,6 +37,9 @@ fn gpu(index: u32, utilization: u32) -> GpuMetrics {
 
 fn engine(endpoint: &str, model: Option<&str>, running: Option<u64>) -> EngineSnapshot {
     EngineSnapshot {
+        sampled_at_ms: 0,
+        sampled_mono_ms: 0,
+        launch_generation: 0,
         api_key_source: None,
         metric_groups: MetricGroup::all(),
         engine_type: EngineType::Vllm,
@@ -78,6 +81,9 @@ fn snapshot_at(timestamp_ms: u64, gpus: Vec<GpuMetrics>) -> MetricsSnapshot {
             used_bytes: 40,
             available_bytes: 60,
             cached_bytes: 0,
+            swap_total_bytes: None,
+            swap_used_bytes: None,
+            pressure_some_avg10_percent: None,
             gpu_estimated_bytes: None,
             gpu_memory_total_bytes: None,
             gpu_memory_used_bytes: None,
@@ -287,6 +293,45 @@ async fn samples_are_stored_per_gpu_and_per_engine_endpoint() {
         1,
         "host metrics duplicated under engine scopes: {metrics:?}"
     );
+}
+
+#[tokio::test]
+async fn host_memory_series_preserve_absence_zero_and_fractional_pressure() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history.sqlite");
+    let mut store = Store::open(&path).unwrap();
+    let mut snapshot = snapshot_at(now_ms() - 2000, vec![gpu(0, 0)]);
+    store.write_snapshot(&snapshot).unwrap();
+    let metrics = store::read_metrics(&path);
+    assert!(!metrics.iter().any(|m| m.metric.starts_with("memory.swap_")
+        || m.metric == "memory.pressure_some_avg10_percent"));
+
+    snapshot.timestamp_ms += 1000;
+    snapshot.memory.swap_total_bytes = Some(8 << 30);
+    snapshot.memory.swap_used_bytes = Some(0);
+    snapshot.memory.pressure_some_avg10_percent = Some(0.04);
+    snapshot.engines = vec![engine("http://127.0.0.1:8000", None, Some(1))];
+    store.write_snapshot(&snapshot).unwrap();
+    for (metric, expected) in [
+        ("memory.swap_total_bytes", 8589934592.0),
+        ("memory.swap_used_bytes", 0.0),
+        ("memory.pressure_some_avg10_percent", 0.04),
+    ] {
+        let reply = store::HistoryQuery::new(
+            path.clone(),
+            store::HistoryRequest {
+                metric: metric.into(),
+                range_seconds: 600,
+                bucket_seconds: 60,
+                agg: store::Agg::Avg,
+                ..Default::default()
+            },
+        )
+        .run();
+        assert_eq!(reply.series.len(), 1, "{metric}");
+        assert_eq!(reply.series[0].points.len(), 1);
+        assert_eq!(reply.series[0].points[0].v, expected, "{metric}");
+    }
 }
 
 #[tokio::test]

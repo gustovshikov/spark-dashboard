@@ -13,6 +13,13 @@ use crate::engines::EngineSnapshot;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::broadcast;
 
+pub(crate) fn collection_interval(period: Duration) -> tokio::time::Interval {
+    // After a stall, leave a full sampling period before the next reading.
+    let mut interval = tokio::time::interval(period);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    interval
+}
+
 /// A complete snapshot of all hardware metrics at a point in time.
 #[derive(Clone, serde::Serialize, serde::Deserialize, Debug)]
 pub struct MetricsSnapshot {
@@ -46,11 +53,12 @@ pub async fn metrics_collector(
     gpu_disabled: crate::gpus::SharedGpuDisabled,
     gpu_inventory: crate::gpus::SharedGpuInventory,
 ) {
-    let mut interval = tokio::time::interval(Duration::from_millis(poll_interval_ms));
+    let mut interval = collection_interval(Duration::from_millis(poll_interval_ms));
 
     // Persistent sysinfo instances for delta-based metrics
     let mut sys = sysinfo::System::new();
-    let mut networks = sysinfo::Networks::new_with_refreshed_list();
+    let mut networks = sysinfo::Networks::new();
+    let mut network_refresh = None;
     let mut disks = sysinfo::Disks::new_with_refreshed_list();
     let mut disk_io = disk::DiskIoSampler::new();
     // Throttle reasons NVML asserted on the previous tick, for edge-triggering
@@ -131,7 +139,7 @@ pub async fn metrics_collector(
         // Refresh sysinfo state (MUST use same instances for deltas)
         sys.refresh_cpu_usage();
         sys.refresh_memory();
-        networks.refresh(true);
+        let network = network::collect_network_metrics(&mut networks, &mut network_refresh);
         disks.refresh(true);
 
         let timestamp_ms = SystemTime::now()
@@ -238,7 +246,7 @@ pub async fn metrics_collector(
             cpu: cpu::collect_cpu_metrics(&sys),
             memory: memory_metrics,
             disk: disk::collect_disk_metrics(&disks, &mut disk_io),
-            network: network::collect_network_metrics(&networks),
+            network,
             engines,
             gpu_events,
         };
@@ -266,11 +274,12 @@ pub async fn metrics_collector(
     gpu_disabled: crate::gpus::SharedGpuDisabled,
     gpu_inventory: crate::gpus::SharedGpuInventory,
 ) {
-    let mut interval = tokio::time::interval(Duration::from_millis(poll_interval_ms));
+    let mut interval = collection_interval(Duration::from_millis(poll_interval_ms));
 
     // Persistent sysinfo instances for delta-based metrics
     let mut sys = sysinfo::System::new();
-    let mut networks = sysinfo::Networks::new_with_refreshed_list();
+    let mut networks = sysinfo::Networks::new();
+    let mut network_refresh = None;
     let mut disks = sysinfo::Disks::new_with_refreshed_list();
     let mut disk_io = disk::DiskIoSampler::new();
     // See the Linux collector: repeating throttle events are edge-triggered.
@@ -288,7 +297,7 @@ pub async fn metrics_collector(
 
         sys.refresh_cpu_usage();
         sys.refresh_memory();
-        networks.refresh(true);
+        let network = network::collect_network_metrics(&mut networks, &mut network_refresh);
         disks.refresh(true);
 
         let timestamp_ms = SystemTime::now()
@@ -345,7 +354,7 @@ pub async fn metrics_collector(
             cpu: cpu::collect_cpu_metrics(&sys),
             memory: memory::collect_memory_metrics(&sys),
             disk: disk::collect_disk_metrics(&disks, &mut disk_io),
-            network: network::collect_network_metrics(&networks),
+            network,
             engines,
             gpu_events,
         };
@@ -421,6 +430,11 @@ pub struct MemoryMetrics {
     pub used_bytes: u64,
     pub available_bytes: u64,
     pub cached_bytes: u64,
+    /// Host swap, not the inference scheduler's swapped requests.
+    pub swap_total_bytes: Option<u64>,
+    pub swap_used_bytes: Option<u64>,
+    /// Linux memory PSI `some avg10`, already a percentage. None without PSI.
+    pub pressure_some_avg10_percent: Option<f32>,
     pub gpu_estimated_bytes: Option<u64>,
     pub gpu_memory_total_bytes: Option<u64>,
     pub gpu_memory_used_bytes: Option<u64>,

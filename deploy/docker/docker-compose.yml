@@ -5,15 +5,16 @@
 # setup, layer the override:
 #   docker compose -f deploy/docker/docker-compose.yml -f deploy/docker/docker-compose.bridge.yml up -d
 #
-# Configure via a .env file (see .env.docker.example). By default this pulls the
-# published image; run `docker compose build` to build from source instead.
+# Configure via .env (see .env.docker.example). Build this fork with
+# `docker compose up -d --build`; the original project's image lacks Splunk support.
 #
 # Run from the repo root with `-f deploy/docker/docker-compose.yml` (or
 # `cd deploy/docker`). The build context is the repo root (`../..`) because the
 # Dockerfile copies src/, frontend/, Cargo.*, and deploy/host/.
 services:
   spark-dashboard:
-    image: ${SPARK_DASHBOARD_IMAGE:-ghcr.io/niklasfrick/spark-dashboard:latest}
+    image: ${SPARK_DASHBOARD_IMAGE:-spark-dashboard:local}
+    pull_policy: never
     build:
       context: ../..
       dockerfile: deploy/docker/Dockerfile
@@ -57,6 +58,8 @@ services:
     environment:
       - SPARK_DASHBOARD_PORT=${SPARK_DASHBOARD_PORT:-3000}
       - SPARK_DASHBOARD_BIND=${SPARK_DASHBOARD_BIND:-0.0.0.0}
+      - SPARK_DASHBOARD_HEC_INCLUDE_IDLE=${SPARK_DASHBOARD_HEC_INCLUDE_IDLE:-0}
+      - SPARK_DASHBOARD_HEC_PRECISE=${SPARK_DASHBOARD_HEC_PRECISE:-0}
       - SPARK_DASHBOARD_POLL_INTERVAL=${SPARK_DASHBOARD_POLL_INTERVAL:-1000}
       - SPARK_DASHBOARD_STATE_DIR=${SPARK_DASHBOARD_STATE_DIR:-/var/lib/spark-dashboard}
       - SPARK_DASHBOARD_GPU_INDEX
@@ -65,6 +68,7 @@ services:
       # Opt-in log viewer (/ws/logs). Off by default: the endpoint is
       # unauthenticated and engine logs can contain prompts — see the README's
       # "Log viewer" section before enabling.
+      - SPARK_DASHBOARD_EXPORT_ONLY=${SPARK_DASHBOARD_EXPORT_ONLY:-0}
       - SPARK_DASHBOARD_ENABLE_LOG_VIEWER=${SPARK_DASHBOARD_ENABLE_LOG_VIEWER:-0}
       - RUST_LOG=${RUST_LOG:-info}
 
