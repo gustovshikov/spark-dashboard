@@ -240,7 +240,24 @@ struct RunArgs {
     #[arg(long, env = "SPARK_DASHBOARD_PROVIDER_API_KEY")]
     provider_api_key: Option<String>,
 
-    /// Enable the experimental log viewer at /ws/logs (Linux only).
+    #[command(flatten)]
+    routes: RouterOptions,
+}
+
+#[derive(Args, Debug, Default)]
+struct RouterOptions {
+    /// Serve only health, export status and version. Does not enable HEC.
+    #[arg(
+        long,
+        env = "SPARK_DASHBOARD_EXPORT_ONLY",
+        value_parser = clap::builder::BoolishValueParser::new(),
+        num_args = 0..=1,
+        default_value_t = false,
+        default_missing_value = "true"
+    )]
+    export_only: bool,
+
+    /// Enable container logs for HEC and, outside export-only mode, /ws/logs (Linux only).
     ///
     /// When set, the dashboard streams container logs from the Docker daemon
     /// using the bollard API. This is opt-in because engine logs can contain
@@ -258,6 +275,21 @@ struct RunArgs {
         default_missing_value = "true"
     )]
     enable_log_viewer: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl RouterOptions {
+    fn log_viewer_startup(&self) {
+        if self.export_only {
+            tracing::info!(
+                "Export-only mode: /ws/logs disabled; container logs will be forwarded to HEC when configured"
+            );
+        } else {
+            tracing::info!(
+                "Log viewer enabled at /ws/logs - unauthenticated, container logs are exposed"
+            );
+        }
+    }
 }
 
 fn main() -> ExitCode {
@@ -426,14 +458,12 @@ async fn run_server_inner(args: RunArgs) -> Result<(), Box<dyn std::error::Error
         gpu_inventory.clone(),
     ));
 
-    // Enable the log viewer if the opt-in flag was passed (Linux only).
-    // This registers /ws/logs in the router; nothing is exposed by default.
+    // HEC forwarding also needs the shared engine state, even when export-only
+    // mode prevents the router from registering /ws/logs.
     #[cfg(target_os = "linux")]
-    if args.enable_log_viewer {
+    if args.routes.enable_log_viewer {
         logs::enable_log_viewer(engine_state.clone());
-        tracing::info!(
-            "Log viewer enabled at /ws/logs - unauthenticated, container logs are exposed"
-        );
+        args.routes.log_viewer_startup();
     }
 
     // Persistence is always on: writing one small document is not the kind of
@@ -495,10 +525,10 @@ async fn run_server_inner(args: RunArgs) -> Result<(), Box<dyn std::error::Error
     ));
 
     // Engine container logs → HEC: only when the log viewer flag is set
-    // (Linux only). The document's `export.hec` target is read live per
+    // (Linux only). The shared HEC target is read live per
     // tick, so the same enable/disable path as the metrics exporter applies.
     #[cfg(target_os = "linux")]
-    if args.enable_log_viewer {
+    if logs::is_log_viewer_enabled() {
         tokio::spawn(logs::run_log_exporter(
             hec_config.clone(),
             hostname.clone(),
@@ -549,7 +579,7 @@ async fn run_server_inner(args: RunArgs) -> Result<(), Box<dyn std::error::Error
         ));
     }
 
-    let app = server::create_router(server::AppState {
+    let state = server::AppState {
         metrics_tx: tx,
         config,
         hec_config,
@@ -568,7 +598,8 @@ async fn run_server_inner(args: RunArgs) -> Result<(), Box<dyn std::error::Error
         sink_paths,
         local_status,
         hostname,
-    });
+    };
+    let app = server::build_router(state, args.routes);
 
     let addr = format!("{}:{}", args.bind, args.port);
     let listener = tokio::net::TcpListener::bind(&addr).await?;
@@ -613,7 +644,7 @@ mod tests {
             .run
     }
 
-    fn with_env_vars(vars: &[(&str, &str)], f: impl FnOnce()) {
+    pub(crate) fn with_env_vars<T>(vars: &[(&str, &str)], f: impl FnOnce() -> T) -> T {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let saved: Vec<_> = vars
             .iter()
@@ -630,8 +661,64 @@ mod tests {
                 None => std::env::remove_var(key),
             }
         }
-        if let Err(panic) = result {
-            std::panic::resume_unwind(panic);
+        match result {
+            Ok(value) => value,
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn export_only_startup_distinguishes_log_forwarding_from_websocket_exposure() {
+        use std::io::{Read, Seek};
+
+        for export_only in [true, false] {
+            let routes = RouterOptions {
+                export_only,
+                enable_log_viewer: true,
+            };
+            let mut file = tempfile::tempfile().unwrap();
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(file.try_clone().unwrap())
+                .finish();
+            tracing::subscriber::with_default(subscriber, || routes.log_viewer_startup());
+            file.rewind().unwrap();
+            let mut output = String::new();
+            file.read_to_string(&mut output).unwrap();
+            if export_only {
+                assert!(
+                    output.contains("/ws/logs disabled") && output.contains("HEC"),
+                    "{output}"
+                );
+                assert!(!output.contains("logs are exposed"), "{output}");
+            } else {
+                assert!(
+                    output.contains("enabled at /ws/logs") && output.contains("unauthenticated"),
+                    "{output}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn export_only_cli_precedes_environment() {
+        with_env_vars(&[("SPARK_DASHBOARD_EXPORT_ONLY", "false")], || {
+            assert!(parse(&["--export-only"]).routes.export_only);
+        });
+        with_env_vars(&[("SPARK_DASHBOARD_EXPORT_ONLY", "true")], || {
+            assert!(!parse(&["--export-only=false"]).routes.export_only);
+        });
+    }
+
+    #[test]
+    fn export_only_rejects_invalid_env_before_startup() {
+        for value in ["truee", "", "2"] {
+            with_env_vars(&[("SPARK_DASHBOARD_EXPORT_ONLY", value)], || {
+                let Err(err) = Cli::try_parse_from(["spark-dashboard"]) else {
+                    panic!("invalid export-only setting {value:?} was accepted");
+                };
+                assert!(err.to_string().contains("--export-only"), "{err}");
+            });
         }
     }
 
