@@ -1488,6 +1488,9 @@ mod tests {
 
     fn engine_with(active: Option<u64>, queued: Option<u64>) -> EngineSnapshot {
         EngineSnapshot {
+            sampled_at_ms: 0,
+            sampled_mono_ms: 0,
+            launch_generation: 0,
             api_key_source: None,
             metric_groups: crate::engines::MetricGroup::all(),
             engine_type: EngineType::Vllm,

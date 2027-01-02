@@ -23,6 +23,9 @@ pub struct DetectedEngine {
     /// for the container. Matched against NVML's per-device compute-process
     /// lists to attribute the engine to the GPU(s) it runs on.
     pub pids: Vec<u32>,
+    /// Launch identity, separate from workers and long-lived container
+    /// wrappers that also belong to the GPU attribution set.
+    pub server_pids: Vec<u32>,
     /// Docker container id (full) when discovered via the Docker scan layer;
     /// `None` for natively-detected engines. Used by the log viewer to stream
     /// the same container the dashboard is showing metrics for, rather than
@@ -55,6 +58,7 @@ impl std::fmt::Debug for DetectedEngine {
             .field("deployment_mode", &self.deployment_mode)
             .field("served_model", &self.served_model)
             .field("pids", &self.pids)
+            .field("server_pids", &self.server_pids)
             .field("container_id", &self.container_id)
             .field("fallback_endpoints", &self.fallback_endpoints)
             .field("log_file", &self.log_file)
@@ -101,23 +105,113 @@ fn default_port(engine_type: &EngineType) -> u16 {
 // Public detection entry point
 // ---------------------------------------------------------------------------
 
-/// Run three-layer detection: process scan, Docker query, API health probe.
-///
-/// Returns only engines whose API health probe succeeded (ready to serve).
-pub async fn detect_engines(
+/// A partial pass can establish presence, never absence.
+#[derive(Default)]
+pub(super) struct DetectionPass {
+    pub engines: Vec<DetectedEngine>,
+    pub complete: bool,
+}
+
+#[derive(Default)]
+pub(super) struct Discovery {
+    probe_cursor: usize,
+    docker_cursor: usize,
+}
+
+/// Rotate the first window on timeout so a full window of hung requests
+/// cannot starve the rest of a stable list. Dropping the stream cancels
+/// pending requests; there are no spawned workers to outlive the scan.
+pub(super) async fn bounded_detection(
+    jobs: impl IntoIterator<Item = impl std::future::Future<Output = Option<DetectedEngine>>>,
+    cursor: &mut usize,
+    deadline: tokio::time::Instant,
+) -> DetectionPass {
+    use futures_util::{stream, StreamExt};
+    const WINDOW: usize = 8;
+    let mut jobs: Vec<_> = jobs.into_iter().enumerate().collect();
+    let count = jobs.len();
+    if count != 0 {
+        jobs.rotate_left(*cursor % count);
+    }
+    let mut pending = stream::iter(jobs)
+        .map(|(index, job)| async move { (index, job.await) })
+        .buffer_unordered(WINDOW);
+    let mut finished = 0;
+    let mut found = Vec::new();
+    while tokio::time::Instant::now() < deadline {
+        let Ok(Some((index, result))) = tokio::time::timeout_at(deadline, pending.next()).await
+        else {
+            break;
+        };
+        finished += 1;
+        if let Some(engine) = result {
+            found.push((index, engine));
+        }
+    }
+    let complete = finished == count;
+    *cursor = if complete {
+        0
+    } else {
+        (*cursor + WINDOW) % count
+    };
+    // Endpoint merging depends on scan order, not network timing.
+    found.sort_unstable_by_key(|(index, _)| *index);
+    DetectionPass {
+        engines: found.into_iter().map(|(_, engine)| engine).collect(),
+        complete,
+    }
+}
+
+/// Reserve at least half of the pass for verification even if Docker stalls.
+pub(super) async fn detect_engines(
     sys: &sysinfo::System,
     client: &reqwest::Client,
     api_keys: &ApiKeyResolver,
-) -> Vec<DetectedEngine> {
-    // Layer 1: process scan
-    let mut candidates = detect_by_process(sys);
+    discovery: &mut Discovery,
+    budget: std::time::Duration,
+) -> DetectionPass {
+    let start = tokio::time::Instant::now();
+    let processes = detect_by_process(sys);
+    let docker = detect_docker_engines(&mut discovery.docker_cursor, start + budget / 2).await;
+    let candidates = candidates_for_verification(processes, docker, is_host_launch);
+    let mut pass = verify_until(
+        candidates.engines,
+        client,
+        api_keys,
+        &mut discovery.probe_cursor,
+        start + budget,
+    )
+    .await;
+    pass.complete &= candidates.complete;
+    pass
+}
 
-    // Layer 2: Docker scan (Linux-only)
-    let docker_candidates = detect_docker_engines().await;
-    merge_docker_candidates(&mut candidates, docker_candidates);
+fn is_host_launch(pid: u32) -> bool {
+    ["net", "pid"].iter().all(|ns| {
+        let Ok(ours) = std::fs::read_link(format!("/proc/self/ns/{ns}")) else {
+            return false;
+        };
+        std::fs::read_link(format!("/proc/{pid}/ns/{ns}")).is_ok_and(|theirs| ours == theirs)
+    })
+}
 
-    // Layer 3: API health probe -- verify each candidate is actually reachable
-    verify_candidates(candidates, client, api_keys).await
+fn candidates_for_verification(
+    mut processes: Vec<DetectedEngine>,
+    docker: DetectionPass,
+    is_host: impl Fn(u32) -> bool,
+) -> DetectionPass {
+    // A missing Docker claim is not evidence of a native launch. Filter before
+    // joining by endpoint: even a matching port could inherit another server's
+    // key. The process scan may have grouped several launches under that port.
+    if !docker.complete {
+        processes
+            .retain(|c| !c.server_pids.is_empty() && c.server_pids.iter().copied().all(&is_host));
+    }
+    merge_docker_candidates(&mut processes, docker.engines);
+    DetectionPass {
+        engines: processes,
+        complete: docker.complete,
+    }
 }
 
 /// The candidates whose API answers as their engine type, each on the first
@@ -128,13 +222,14 @@ pub async fn detect_engines(
 /// too, where it names one. The host scan's guess at a llama-server's
 /// default port and a container whose processes could not be listed can
 /// meet there, though they had no endpoint in common before the probe.
-async fn verify_candidates(
+async fn verify_until(
     candidates: Vec<DetectedEngine>,
     client: &reqwest::Client,
     api_keys: &ApiKeyResolver,
-) -> Vec<DetectedEngine> {
-    let mut verified = Vec::new();
-    for mut candidate in candidates {
+    cursor: &mut usize,
+    deadline: tokio::time::Instant,
+) -> DetectionPass {
+    let jobs = candidates.into_iter().map(|mut candidate| async move {
         let fallbacks = std::mem::take(&mut candidate.fallback_endpoints);
         for endpoint in std::iter::once(candidate.endpoint.clone()).chain(fallbacks) {
             let http = EngineHttp::new(
@@ -151,12 +246,18 @@ async fn verify_candidates(
                     );
                 }
                 candidate.endpoint = endpoint;
-                join_on_endpoint(&mut verified, candidate);
-                break;
+                return Some(candidate);
             }
         }
+        None
+    });
+    let mut pass = bounded_detection(jobs, cursor, deadline).await;
+    let mut verified = Vec::new();
+    for candidate in pass.engines {
+        join_on_endpoint(&mut verified, candidate);
     }
-    verified
+    pass.engines = verified;
+    pass
 }
 
 /// Merge Docker results into the process-scan candidates.
@@ -218,6 +319,9 @@ fn join_on_endpoint(candidates: &mut Vec<DetectedEngine>, candidate: DetectedEng
         }
     }
     existing.pids.sort_unstable();
+    existing.server_pids.extend(candidate.server_pids);
+    existing.server_pids.sort_unstable();
+    existing.server_pids.dedup();
     if existing.container_id.is_none() {
         existing.container_id = candidate.container_id;
     }
@@ -275,6 +379,7 @@ fn absorb_container_processes(
             return true;
         }
         c.pids.retain(|pid| !container.pids.contains(pid));
+        c.server_pids.retain(|pid| !container.pids.contains(pid));
         if !c.pids.is_empty() {
             return true;
         }
@@ -368,13 +473,9 @@ fn is_llama_server(args: &[&str]) -> bool {
     matches!(program, Some("llama-server" | "llama-server.exe"))
 }
 
-/// Which engine a command line runs, if any. Ollama's server is told by its
-/// program and subcommand together (`is_ollama_server`), llama.cpp's by its
-/// program (`is_llama_server`); otherwise the first argument that names an
-/// engine's server decides. The program comes before its arguments, so a
-/// path or flag value that happens to name the other engine — `python3 -m
-/// sglang.launch_server --download-dir /data/vllm` — cannot turn the process
-/// into that engine too. A process is at most one engine.
+/// Match the program or Python entry point, never arbitrary arguments:
+/// `docker top` flattens shell scripts into words, so even a standalone
+/// `vllm` can just be part of a supervisor's restart loop.
 fn engine_of_command<'a>(args: impl IntoIterator<Item = &'a str>) -> Option<EngineType> {
     let args: Vec<&str> = args.into_iter().collect();
     if is_ollama_server(&args) {
@@ -383,7 +484,41 @@ fn engine_of_command<'a>(args: impl IntoIterator<Item = &'a str>) -> Option<Engi
     if is_llama_server(&args) {
         return Some(EngineType::LlamaCpp);
     }
-    args.into_iter().find_map(server_named_by)
+    let program = *args.first()?;
+    if let Some(engine) = server_named_by(program) {
+        return Some(engine);
+    }
+    let python = program.rsplit(['/', '\\']).next()?.trim_end_matches(".exe");
+    if !python
+        .strip_prefix("python")
+        .is_some_and(|version| version.chars().all(|c| c.is_ascii_digit() || c == '.'))
+    {
+        return None;
+    }
+    // Python options can precede either a console script or `-m module`.
+    let mut args = args[1..].iter().copied();
+    let entry = loop {
+        match args.next()? {
+            "-c" => return None,
+            "-m" | "--" => break args.next()?,
+            "-W" | "-X" => {
+                args.next()?;
+            }
+            flag if flag.starts_with('-') => continue,
+            script => break script,
+        }
+    };
+    if let Some(engine) = server_named_by(entry) {
+        return Some(engine);
+    }
+    // The Strata/Basalt Python front names its engine only in a flag.
+    while let Some(arg) = args.next() {
+        if matches!(arg, "--engine" | "--engine-bin") {
+            return server_named_by(args.next()?)
+                .filter(|ty| matches!(ty, EngineType::Strata | EngineType::Basalt));
+        }
+    }
+    None
 }
 
 /// The argv form of [`engine_of_command`], for the host process scan: each
@@ -501,7 +636,7 @@ fn is_llamacpp_image(image: &str) -> bool {
 ///      model path) is SGLang.
 ///   2. the **command** is what the entrypoint runs — its launch form, read
 ///      like a host process's (`ollama serve` or `llama-server` by any path,
-///      or the first argument naming a server), so
+///      or a native or Python server entry point), so
 ///      `python3 -m sglang.launch_server --model-path /models/x-vllm-awq`
 ///      is SGLang. Failing a launch form, a command that mentions exactly
 ///      one engine anywhere (a shell wrapper's quoted `"vllm serve ..."`)
@@ -1274,7 +1409,7 @@ fn engines_from_processes(
         let log_file = parse_log_file_from_args(cmd);
         match seen_endpoints.get(&(engine_type.clone(), endpoint.clone())) {
             Some(&slot) => {
-                detected[slot].pids.push(pid);
+                detected[slot].server_pids.push(pid);
                 // The launch flags live in whichever process carries them — for
                 // Strata that is the Python front, which is not necessarily the
                 // first process to establish this endpoint — so a slot that
@@ -1294,7 +1429,8 @@ fn engines_from_processes(
                     endpoint,
                     deployment_mode: DeploymentMode::Native,
                     served_model,
-                    pids: vec![pid],
+                    pids: Vec::new(),
+                    server_pids: vec![pid],
                     container_id: None,
                     fallback_endpoints,
                     log_file,
@@ -1311,7 +1447,7 @@ fn engines_from_processes(
     // root PID. Re-read every detection tick, so a newly loaded model's
     // runner joins its engine.
     for d in &mut detected {
-        d.pids = expand_pid_tree(&d.pids, &tree);
+        d.pids = expand_pid_tree(&d.server_pids, &tree);
     }
     detected
 }
@@ -1801,13 +1937,14 @@ fn parse_sglang_model_from_command_str(cmd: &str) -> Option<String> {
 // ---------------------------------------------------------------------------
 
 #[cfg(target_os = "linux")]
-pub async fn detect_docker_engines() -> Vec<DetectedEngine> {
-    use bollard::models::PortSummaryTypeEnum;
-    use bollard::query_parameters::{ListContainersOptions, TopOptionsBuilder};
+async fn detect_docker_engines(
+    cursor: &mut usize,
+    deadline: tokio::time::Instant,
+) -> DetectionPass {
     use bollard::Docker;
 
     let docker = match Docker::connect_with_local_defaults() {
-        Ok(d) => d,
+        Ok(d) => d.with_timeout(std::time::Duration::from_secs(2)),
         Err(e) => {
             // Elevated to info: if multi-instance containerized vLLM isn't being
             // picked up, the operator needs to know Docker discovery failed.
@@ -1819,29 +1956,47 @@ pub async fn detect_docker_engines() -> Vec<DetectedEngine> {
                  and is the socket at /var/run/docker.sock?): {}",
                 e
             );
-            return vec![];
+            return DetectionPass {
+                engines: Vec::new(),
+                complete: true,
+            };
         }
     };
 
+    docker_candidates(&docker, cursor, deadline).await
+}
+
+#[cfg(target_os = "linux")]
+async fn docker_candidates(
+    docker: &bollard::Docker,
+    cursor: &mut usize,
+    deadline: tokio::time::Instant,
+) -> DetectionPass {
+    use bollard::models::PortSummaryTypeEnum;
+    use bollard::query_parameters::{ListContainersOptions, TopOptionsBuilder};
     let opts = ListContainersOptions {
         all: false, // only running containers
         ..Default::default()
     };
 
-    let containers = match docker.list_containers(Some(opts)).await {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::info!(
-                "Failed to list Docker containers (permission/socket issue?): {}",
-                e
-            );
-            return vec![];
-        }
-    };
+    let containers =
+        match tokio::time::timeout_at(deadline, docker.list_containers(Some(opts))).await {
+            Ok(Ok(c)) => c,
+            Err(_) => return DetectionPass::default(),
+            Ok(Err(e)) => {
+                tracing::info!(
+                    "Failed to list Docker containers (permission/socket issue?): {}",
+                    e
+                );
+                return DetectionPass::default();
+            }
+        };
 
-    let mut detected = Vec::new();
-
-    for container in &containers {
+    // Even a container that cannot be classified may own a host-scan PID.
+    // Record coverage before any early return, independently of job completion.
+    let mut coverage = vec![false; containers.len()];
+    let jobs = containers.iter().zip(&mut coverage);
+    let jobs = jobs.map(|(container, covered)| async move {
         let image = container
             .image
             .as_deref()
@@ -1867,22 +2022,22 @@ pub async fn detect_docker_engines() -> Vec<DetectedEngine> {
         //
         // They are also read for containers nothing else classifies: they
         // decide those alone (see `class_from_processes`).
-        let mut pids: Vec<u32> = Vec::new();
+        let mut top_pids = Vec::new();
         let mut commands: Vec<String> = Vec::new();
         if !container_id.is_empty() {
             let top_opts = TopOptionsBuilder::default().ps_args("-eo pid,args").build();
             match docker.top_processes(container_id, Some(top_opts)).await {
                 Ok(top) => {
                     for row in top.processes.iter().flatten() {
-                        pids.extend(parse_pid_from_top_row(row));
+                        top_pids.push(parse_pid_from_top_row(row));
                         commands.push(top_row_command(row));
                     }
                 }
                 Err(e) => tracing::debug!("docker top failed for {}: {}", container_id, e),
             }
         }
-        pids.sort_unstable();
-        pids.dedup();
+        let (pids, complete) = docker_top_pids(&top_pids);
+        *covered = complete;
 
         // The image and the container's entrypoint are trustworthy signals on
         // their own. A container *name* is not: names are operator-chosen and
@@ -1901,18 +2056,15 @@ pub async fn detect_docker_engines() -> Vec<DetectedEngine> {
         // image can spell the engine's name into a word none of the spellings
         // knows (`llamampere`) — yet what the container actually runs is
         // llama-server, under its own name, where no branding can hide it.
-        let Some(class) = classify_container(
+        let ContainerClass {
+            engine_type,
+            strong_signal,
+        } = classify_container(
             container.names.as_deref().unwrap_or_default(),
             &image,
             &command,
         )
-        .or_else(|| class_from_processes(&commands)) else {
-            continue;
-        };
-        let ContainerClass {
-            engine_type,
-            strong_signal,
-        } = class;
+        .or_else(|| class_from_processes(&commands))?;
 
         // A container that only matched by name has to prove itself. Nothing
         // that merely calls itself an engine becomes an engine.
@@ -1921,8 +2073,10 @@ pub async fn detect_docker_engines() -> Vec<DetectedEngine> {
                 "Container named like an engine (image={}) runs no engine process; skipping",
                 container.image.as_deref().unwrap_or("?"),
             );
-            continue;
+            return None;
         }
+
+        let server_pids = docker_server_pids(top_pids, &commands, &engine_type);
 
         // Where the host reaches the container: its published ports and its
         // network mode. Ollama and llama.cpp read where they listen inside
@@ -1948,7 +2102,7 @@ pub async fn detect_docker_engines() -> Vec<DetectedEngine> {
             .as_ref()
             .and_then(|h| h.network_mode.as_deref());
         let env = match engine_type {
-            EngineType::Ollama | EngineType::LlamaCpp => container_env(&docker, container_id).await,
+            EngineType::Ollama | EngineType::LlamaCpp => container_env(docker, container_id).await,
             EngineType::Vllm
             | EngineType::Sglang
             | EngineType::Strata
@@ -1974,7 +2128,7 @@ pub async fn detect_docker_engines() -> Vec<DetectedEngine> {
                         container.image.as_deref().unwrap_or("?"),
                         listen.port,
                     );
-                    continue;
+                    return None;
                 }
             }
         } else if engine_type == EngineType::LlamaCpp {
@@ -1997,7 +2151,7 @@ pub async fn detect_docker_engines() -> Vec<DetectedEngine> {
                      (a Unix socket, or --port 0); skipping",
                     container.image.as_deref().unwrap_or("?"),
                 );
-                continue;
+                return None;
             };
             let mut endpoints =
                 llamacpp_container_endpoints(&listen, network_mode, &published).into_iter();
@@ -2009,7 +2163,7 @@ pub async fn detect_docker_engines() -> Vec<DetectedEngine> {
                     container.image.as_deref().unwrap_or("?"),
                     listen.ports().collect::<Vec<_>>(),
                 );
-                continue;
+                return None;
             };
             (endpoint, endpoints.collect(), launch.served_model())
         } else {
@@ -2055,12 +2209,13 @@ pub async fn detect_docker_engines() -> Vec<DetectedEngine> {
             fallback_endpoints,
             served_model,
         );
-        detected.push(DetectedEngine {
+        Some(DetectedEngine {
             engine_type,
             endpoint,
             deployment_mode: DeploymentMode::Docker,
             served_model,
             pids,
+            server_pids,
             container_id: container.id.clone(),
             fallback_endpoints,
             // shortcut: a container's key is never read from its environment or
@@ -2068,10 +2223,20 @@ pub async fn detect_docker_engines() -> Vec<DetectedEngine> {
             // saved configures it, or runs the engine on the host.
             log_file: None,
             api_key: None,
-        });
-    }
+        })
+    });
+    let mut pass = bounded_detection(jobs, cursor, deadline).await;
+    pass.complete &= coverage.into_iter().all(|covered| covered);
+    pass
+}
 
-    detected
+#[cfg(any(target_os = "linux", test))]
+fn docker_top_pids(rows: &[Option<u32>]) -> (Vec<u32>, bool) {
+    let mut pids: Vec<_> = rows.iter().flatten().copied().collect();
+    let complete = !rows.is_empty() && pids.len() == rows.len();
+    pids.sort_unstable();
+    pids.dedup();
+    (pids, complete)
 }
 
 /// A container's environment as `docker inspect` reports it (Config.Env:
@@ -2089,6 +2254,22 @@ async fn container_env(docker: &bollard::Docker, container_id: &str) -> Vec<Stri
             Vec::new()
         }
     }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn docker_server_pids(
+    top_pids: Vec<Option<u32>>,
+    commands: &[String],
+    engine_type: &EngineType,
+) -> Vec<u32> {
+    // Keep row alignment even for malformed PIDs. No recognizable server
+    // means unknown launch, not that every wrapper and worker is a server.
+    top_pids
+        .into_iter()
+        .zip(commands)
+        .filter(|(_, cmd)| runs_engine(cmd, engine_type))
+        .filter_map(|(pid, _)| pid)
+        .collect()
 }
 
 /// The command line of a `docker top` row produced with
@@ -2188,9 +2369,15 @@ fn parse_port_from_command_str(cmd: &str) -> Option<String> {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub async fn detect_docker_engines() -> Vec<DetectedEngine> {
+async fn detect_docker_engines(
+    _cursor: &mut usize,
+    _deadline: tokio::time::Instant,
+) -> DetectionPass {
     tracing::debug!("Docker engine detection stubbed on non-Linux");
-    vec![]
+    DetectionPass {
+        engines: Vec::new(),
+        complete: true,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2316,6 +2503,17 @@ fn service_matches(found: Option<&str>, expected: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn verify_candidates(
+        candidates: Vec<DetectedEngine>,
+        client: &reqwest::Client,
+        api_keys: &ApiKeyResolver,
+    ) -> Vec<DetectedEngine> {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(4);
+        let pass = verify_until(candidates, client, api_keys, &mut 0, deadline).await;
+        assert!(pass.complete);
+        pass.engines
+    }
 
     fn to_args(parts: &[&str]) -> Vec<OsString> {
         parts.iter().map(OsString::from).collect()
@@ -2695,6 +2893,7 @@ mod tests {
             deployment_mode: mode,
             served_model: None,
             pids: pids.to_vec(),
+            server_pids: pids.to_vec(),
             container_id: None,
             fallback_endpoints: Vec::new(),
             log_file: None,
@@ -2702,10 +2901,222 @@ mod tests {
         }
     }
 
+    #[test]
+    fn docker_ownership_partial_pass_defers_unconfirmed_launches() {
+        // The second container publishes 8000 as 9000, but its lookup stalled.
+        // A different server answering on 8000 cannot prove launch ownership.
+        let mut unclaimed = candidate("http://localhost:8000", DeploymentMode::Native, &[20]);
+        unclaimed.api_key = Some("synthetic-marker".into());
+        let ready = candidate("http://localhost:8001", DeploymentMode::Docker, &[10]);
+        let docker = DetectionPass {
+            engines: vec![ready],
+            complete: false,
+        };
+        let mut collision = unclaimed.clone();
+        collision.endpoint = "http://localhost:8001".into();
+        collision.server_pids = vec![30, 40];
+        collision.pids = collision.server_pids.clone();
+        let host = candidate("http://localhost:8002", DeploymentMode::Native, &[50]);
+        let pass = candidates_for_verification(vec![unclaimed, collision, host], docker, |pid| {
+            matches!(pid, 30 | 50)
+        });
+        assert!(!pass.complete);
+        let candidates = pass.engines;
+        assert_eq!(
+            candidates.len(),
+            2,
+            "unconfirmed launch reached verification"
+        );
+        assert_eq!(candidates[0].deployment_mode, DeploymentMode::Native);
+        assert_eq!(candidates[0].pids, [50]);
+        assert_eq!(candidates[1].deployment_mode, DeploymentMode::Docker);
+        assert_eq!(candidates[1].pids, [10]);
+        assert!(candidates[1].api_key.is_none());
+    }
+
+    #[test]
+    fn docker_ownership_without_docker_needs_no_namespace_access() {
+        let docker = DetectionPass {
+            engines: vec![],
+            complete: true,
+        };
+        let host = candidate("http://localhost:8000", DeploymentMode::Native, &[20]);
+        let pass = candidates_for_verification(vec![host], docker, |_| false);
+        assert!(pass.complete);
+        assert_eq!(pass.engines.len(), 1);
+        assert_eq!(pass.engines[0].pids, [20]);
+    }
+
+    #[test]
+    fn docker_ownership_failed_top_does_not_authorize_a_native_launch() {
+        // Even a finished job can lack ownership evidence: the image and
+        // published port were available, but `top` failed or lost a PID.
+        for rows in [vec![], vec![Some(10), None]] {
+            let (pids, complete) = docker_top_pids(&rows);
+            let docker = DetectionPass {
+                engines: vec![candidate(
+                    "http://localhost:9000",
+                    DeploymentMode::Docker,
+                    &pids,
+                )],
+                complete,
+            };
+            let processes = vec![candidate(
+                "http://localhost:8000",
+                DeploymentMode::Native,
+                &[20],
+            )];
+            let pass = candidates_for_verification(processes, docker, |_| false);
+            assert!(!pass.complete, "missing docker top PID coverage");
+            assert_eq!(pass.engines.len(), 1);
+            assert_eq!(pass.engines[0].endpoint, "http://localhost:9000");
+        }
+    }
+
     /// A `docker top` row's command line, from the raw `pid args…` text a test
     /// writes (the PID column is what `top_row_command` drops).
     fn row_command(row: &str) -> String {
         top_row_command(&row.split(' ').map(String::from).collect::<Vec<_>>())
+    }
+
+    #[tokio::test]
+    async fn slow_candidates_do_not_discard_ready_engines_or_starve_the_tail() {
+        use super::super::test_server::TestServer;
+        use std::time::Duration;
+        let ready = TestServer::start(|_| (200, String::new())).await;
+        let slow =
+            TestServer::start_delayed(|_| (200, String::new(), Duration::from_secs(5))).await;
+        let tail = TestServer::start(|_| (200, String::new())).await;
+        let mut candidates = vec![candidate(&ready.url, DeploymentMode::Native, &[1])];
+        for pid in 2..=17 {
+            candidates.push(candidate(
+                &format!("{}/{}", slow.url, pid),
+                DeploymentMode::Native,
+                &[pid],
+            ));
+        }
+        candidates.push(candidate(&tail.url, DeploymentMode::Native, &[18]));
+        let client = reqwest::Client::new();
+        let keys = no_keys();
+        let mut map = HashMap::new();
+        let mut discovered = HashMap::new();
+        let budget = Duration::from_millis(250);
+        let mut cursor = 0;
+        for tick in 0..3 {
+            let pass = tokio::time::timeout(
+                Duration::from_secs(1),
+                verify_until(
+                    candidates.clone(),
+                    &client,
+                    &keys,
+                    &mut cursor,
+                    tokio::time::Instant::now() + budget,
+                ),
+            )
+            .await
+            .expect("discovery overran the poll interval");
+            assert!(!pass.complete);
+            super::super::reconcile_registrations(
+                &mut map,
+                &mut discovered,
+                pass,
+                &Default::default(),
+                &client,
+                &HashSet::new(),
+            );
+            assert!(
+                map.contains_key(&(EngineType::Vllm, ready.url.clone())),
+                "lost a completed probe at tick {tick}"
+            );
+            assert!(!slow.requests().is_empty());
+        }
+        assert!(
+            map.contains_key(&(EngineType::Vllm, tail.url.clone())),
+            "never reached the healthy tail"
+        );
+        assert_eq!(map.len(), 2);
+        assert_eq!(map[&(EngineType::Vllm, ready.url.clone())].pids, [1]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn docker_top_stall_does_not_lose_another_containers_server() {
+        use super::super::test_server::TestServer;
+        use std::time::Duration;
+        let server = TestServer::start_delayed(|r| {
+            let path = r.path.split('?').next().unwrap();
+            if path.ends_with("/containers/json") {
+                (200, r#"[{"Id":"ready","Image":"vllm"},{"Id":"slow","Image":"other"}]"#.into(), Duration::ZERO)
+            } else if path.ends_with("/ready/top") {
+                (200, r#"{"Processes":[["10","sh -c while true; do vllm serve model; done"],["11","vllm serve model"]]}"#.into(), Duration::ZERO)
+            } else {
+                (200, "{}".into(), Duration::from_secs(5))
+            }
+        }).await;
+        let docker =
+            bollard::Docker::connect_with_http(&server.url, 2, bollard::API_DEFAULT_VERSION)
+                .unwrap();
+        let budget = Duration::from_millis(300);
+        let pass = tokio::time::timeout(
+            Duration::from_secs(1),
+            docker_candidates(&docker, &mut 0, tokio::time::Instant::now() + budget),
+        )
+        .await
+        .expect("docker top exceeded its budget");
+        assert!(!pass.complete);
+        let engines = pass.engines;
+        assert!(
+            server
+                .requests()
+                .iter()
+                .any(|r| r.path.contains("/slow/top")),
+            "{:?}",
+            server.requests()
+        );
+        assert_eq!(engines.len(), 1, "lost docker top result before timeout");
+        assert_eq!(engines[0].pids, [10, 11]);
+        assert_eq!(engines[0].server_pids, [11]);
+    }
+
+    #[test]
+    fn docker_top_wrapper_does_not_hide_a_replaced_server() {
+        let mut map = HashMap::new();
+        let mut keys = HashMap::new();
+        let client = reqwest::Client::new();
+        let mut register = |child: &str, command: &str| {
+            let rows = [
+                to_row(&["10", "/bin/sh -c while true; do vllm serve model; done"]),
+                to_row(&["?", "vllm serve model"]),
+                to_row(&[child, command]),
+                to_row(&["99", "VLLM::EngineCore"]),
+            ];
+            let top: Vec<_> = rows.iter().map(|row| parse_pid_from_top_row(row)).collect();
+            let commands: Vec<_> = rows.iter().map(|row| top_row_command(row)).collect();
+            let pids: Vec<_> = top.iter().flatten().copied().collect();
+            let mut d = candidate("http://localhost:8000", DeploymentMode::Docker, &pids);
+            d.server_pids = docker_server_pids(top, &commands, &d.engine_type);
+            let state =
+                super::super::register_detection(&mut map, &mut keys, &d, &client, &HashSet::new());
+            assert_eq!(state.pids, pids);
+            (state.launch_generation, d.server_pids)
+        };
+        let first = register("20", "vllm serve model");
+        let next = register("30", "/opt/python3.12 /opt/bin/vllm serve model");
+        assert_ne!(
+            first.0, next.0,
+            "the child changed while the shell survived"
+        );
+        assert_eq!(first.1, [20]);
+        assert_eq!(next.1, [30]);
+        let gap = register("40", "sleep 1");
+        assert!(
+            gap.1.is_empty(),
+            "unknown launch is not the wrapper or worker"
+        );
+        assert_eq!(gap.0, next.0);
+        let module = register("50", "python3 -u -m vllm.entrypoints.openai.api_server");
+        assert_eq!(module.1, [50]);
+        assert_ne!(module.0, next.0);
     }
 
     #[test]
@@ -2980,6 +3391,101 @@ mod tests {
             endpoints,
             vec!["http://localhost:30000", "http://localhost:8000"]
         );
+    }
+
+    #[tokio::test]
+    async fn manual_vllm_restarts_on_disjoint_server_pids_without_a_probe_gap() {
+        use super::super::{
+            create_adapter, register_detection, test_server::TestServer, EngineState,
+        };
+        use std::sync::{Arc, Mutex};
+
+        let launch = Arc::new(Mutex::new(("first", 10)));
+        let served = launch.clone();
+        let server = TestServer::start(move |r| {
+            let (model, count) = *served.lock().unwrap();
+            match r.path.as_str() {
+                "/health" => (200, String::new()),
+                "/metrics" => (
+                    200,
+                    format!(
+                        "vllm:generation_tokens_total {count}\n\
+                         vllm:time_to_first_token_seconds_count {count}\n"
+                    ),
+                ),
+                "/v1/models" => (200, format!(r#"{{"data":[{{"id":"{model}"}}]}}"#)),
+                _ => (404, String::new()),
+            }
+        })
+        .await;
+        let client = reqwest::Client::new();
+        let key = (EngineType::Vllm, server.url.clone());
+        let adapter = create_adapter(key.0.clone(), key.1.clone(), client.clone(), None, None);
+        let mut seeded = EngineState::new(adapter, DeploymentMode::Native);
+        let first = seeded.poll().await;
+        assert_eq!(first.model.unwrap().name, "first");
+        let pinned = HashSet::from([key.clone()]);
+        let mut map = HashMap::from([(key, seeded)]);
+        let mut keys = HashMap::new();
+
+        // Learning a PID or missing one isn't a restart. The next server
+        // has already overtaken both counters and shares a worker PID.
+        let mut d = candidate(&server.url, DeploymentMode::Native, &[10]);
+        for pids in [vec![10], vec![10, 11], vec![]] {
+            d.server_pids = pids;
+            d.pids = d.server_pids.clone();
+            d.pids.push(99);
+            let state = register_detection(&mut map, &mut keys, &d, &client, &pinned);
+            assert_eq!(state.launch_generation, first.launch_generation);
+        }
+        *launch.lock().unwrap() = ("second", 100);
+        d.server_pids = vec![20];
+        d.pids = vec![20, 99];
+        let state = register_detection(&mut map, &mut keys, &d, &client, &pinned);
+        let second = state.poll().await;
+        assert_eq!(second.model.unwrap().name, "second");
+        assert_ne!(second.launch_generation, first.launch_generation);
+        let metrics = second.metrics.unwrap();
+        assert_eq!(metrics.total_generation_tokens, Some(100));
+        assert_eq!(metrics.warming_up, first.metrics.unwrap().warming_up);
+        let next = register_detection(&mut map, &mut keys, &d, &client, &pinned);
+        let next = next.poll().await;
+        assert_eq!(next.launch_generation, second.launch_generation);
+        let asks = server
+            .requests()
+            .iter()
+            .filter(|r| r.path == "/v1/models")
+            .count();
+        assert_eq!(asks, 2);
+    }
+
+    #[tokio::test]
+    async fn a_new_server_on_the_same_endpoint_replaces_the_launch_hint() {
+        use super::super::{register_detection, test_server::TestServer};
+        let server = TestServer::start(|_| (401, String::new())).await;
+        let mut map = HashMap::new();
+        let mut keys = HashMap::new();
+        let client = reqwest::Client::new();
+        let mut pinned = HashSet::new();
+        for (pid, hint, expected) in [
+            (10, "first", "first"),
+            (10, "alias", "first"),
+            (20, "second", "second"),
+            (30, "third", "second"),
+        ] {
+            let cmd = format!("vllm serve {hint} --port 8000");
+            let mut d = scan(&[(pid, None, &cmd), (99, Some(pid), "worker")]).remove(0);
+            d.endpoint = server.url.clone();
+            if pid == 30 {
+                pinned.insert((d.engine_type.clone(), d.endpoint.clone()));
+            }
+            let state = register_detection(&mut map, &mut keys, &d, &client, &pinned);
+            // The API refuses metadata: only the launch hint can name it.
+            let model = state.adapter.get_model_info().await.model.unwrap();
+            assert_eq!(model.name, expected);
+            assert_eq!(state.model_hint.as_deref(), Some(expected));
+            state.pids.clear(); // a missed detection between rounds
+        }
     }
 
     /// Several processes of one server on one endpoint (workers forked with

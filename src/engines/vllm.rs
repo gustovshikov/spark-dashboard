@@ -79,6 +79,14 @@ impl VllmAdapter {
 
 #[async_trait]
 impl EngineAdapter for VllmAdapter {
+    fn reset_launch(&mut self) {
+        self.gen_rate = Mutex::default();
+        self.prompt_rate = Mutex::default();
+        self.model.reset_launch();
+        self.warmup.get_mut().reset_launch();
+        self.prev_spec_decode = Mutex::default();
+    }
+
     fn engine_type(&self) -> EngineType {
         EngineType::Vllm
     }
@@ -102,6 +110,10 @@ impl EngineAdapter for VllmAdapter {
 
     async fn get_model_info(&self) -> ModelResolution {
         self.model.resolve(&self.http).await
+    }
+
+    async fn counters_reset(&self) -> bool {
+        self.warmup.lock().await.counters_reset
     }
 
     async fn get_metrics(&self) -> Option<EngineMetrics> {
@@ -958,10 +970,12 @@ vllm:prefix_cache_queries_total 175.0
         for expected in [100, 150] {
             let metrics = adapter.get_metrics().await.unwrap();
             assert_eq!(metrics.total_generation_tokens, Some(expected));
+            assert!(!adapter.counters_reset().await);
         }
         // Even a parseable error body must not cause or hide a restart.
         for _ in 0..2 {
             assert!(adapter.get_metrics().await.is_none());
+            assert!(!adapter.counters_reset().await);
         }
         assert_eq!(server.requests().len(), 4);
         assert_eq!(
@@ -983,6 +997,7 @@ vllm:prefix_cache_queries_total 175.0
 
         let restarted = adapter.get_metrics().await.unwrap();
         assert_eq!(restarted.total_generation_tokens, Some(120));
+        assert!(adapter.counters_reset().await);
         assert_eq!(restarted.tokens_per_sec, None);
     }
 

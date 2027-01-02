@@ -95,6 +95,10 @@ impl WarmupTracker {
         }
     }
 
+    pub(super) fn reset_launch(&mut self) {
+        *self = Self::new(self.skip_requests, self.trigger_key);
+    }
+
     /// Process a single `/metrics` poll and return the metrics adjusted for
     /// warmup. Mutates internal state (initial cursor, baseline snapshot,
     /// regression resets).
