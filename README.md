@@ -22,7 +22,7 @@ Splunk app with two Dashboard Studio dashboards built for that data
 
 Always from a clone of this repo — there is no crates.io crate, and the
 `spark-dashboard` name there belongs to a different project (requires Rust
-1.95+, a C compiler, Node 20+, and NVIDIA drivers):
+1.95+, a C compiler, Node.js 24 LTS, and NVIDIA drivers):
 
 ```bash
 git clone https://github.com/shiftySenpai/spark-dashboard.git
@@ -324,7 +324,7 @@ clone of this repo, never `cargo install spark-dashboard`.
 
 ```bash
 # On the host, as your normal user. Requires Rust 1.95+, a C compiler (the
-# bundled SQLite needs `cc`), Node 20+/npm, and NVIDIA drivers. The script
+# bundled SQLite needs `cc`), Node.js 24 LTS/npm, and NVIDIA drivers. The script
 # escalates to sudo only for the systemd wiring step (one password prompt).
 git clone https://github.com/shiftySenpai/spark-dashboard.git
 cd spark-dashboard
@@ -995,7 +995,7 @@ alternatives are in [docs/adr/0007-local-sinks-jsonl-and-sqlite.md](docs/adr/000
 
 ### Prerequisites
 
-- **Local machine** (macOS or Linux): Node.js 20+, npm, rsync, ssh, and a C
+- **Local machine** (macOS or Linux): Node.js 24 LTS, npm, rsync, ssh, and a C
   compiler (`gcc`/`clang`) — the local metric store uses `rusqlite` with
   `bundled`, which compiles SQLite from source
 - **Remote host**: Linux + NVIDIA drivers, Rust 1.95+, SSH access with key-based auth (no password prompts)
