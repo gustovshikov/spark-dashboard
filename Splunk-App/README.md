@@ -135,9 +135,17 @@ Metrics used:
 | Group | Metrics |
 |---|---|
 | GPU `i` | `gpu{i}.utilization_pct`, `gpu{i}.temperature_celsius`, `gpu{i}.power_watts`, `gpu{i}.memory_used_bytes`, `gpu{i}.memory_total_bytes` |
-| System | `cpu.utilization_pct`, `memory.used_bytes`, `memory.available_bytes`, `disk.read_bytes_per_sec`, `disk.write_bytes_per_sec`, `network.rx_bytes_per_sec`, `network.tx_bytes_per_sec` |
+| System | `cpu.utilization_pct`, `memory.used_bytes`, `memory.available_bytes`, `memory.swap_total_bytes`, `memory.swap_used_bytes`, `memory.pressure_some_avg10_percent`, `disk.read_bytes_per_sec`, `disk.write_bytes_per_sec`, `network.rx_bytes_per_sec`, `network.tx_bytes_per_sec` |
 | Engine (any detected engine: vllm, sglang, ollama, llamacpp, strata, infernix, basalt) | `inference_engine`/`model` identity fields, bare names: `{window_prompt_tokens_per_sec, window_tokens_per_sec, prompt_tokens_per_sec, avg_prompt_tokens_per_sec, per_request_prompt_tps, total_prompt_tokens, tokens_per_sec, avg_tokens_per_sec, per_request_tps, total_generation_tokens, ttft_ms, e2e_latency_ms, queue_time_ms, inter_token_latency_ms, avg_batch_size, req_running, req_waiting, total_requests, swapped_requests, preemptions_total, kv_cache_percent, prefix_cache_hit_rate, prefix_cache_queries_total, spec_decode_acceptance_rate, spec_decode_accepted_tokens_total, spec_decode_draft_tokens_total}`, plus the `model` field (the served model; the launch alias when the operator set one). The inter-token tile reads `inter_token_latency_ms`, **not** `tpot_ms` — only vLLM's adapter ever fills `tpot_ms`, while every engine fills `inter_token_latency_ms` |
 | Liveness | Feed: selected engine samples over 3 m, even during warmup. Events counts matching rows; Metrics counts `cpu.utilization_pct`, included on every engine sample, with the same engine/model filters. HEC: latest connectivity heartbeat in the last hour (down after 180 s, unconfigured if none). |
+
+Host swap and pressure are independent of engine `swapped_requests`. In Events
+mode, `memory_swap_used_bytes` and `memory_swap_total_bytes` are byte counts;
+a host with swap disabled reports zero for both. `memory_pressure_some_avg10_percent`
+is Linux memory PSI `some avg10`: the percentage of time at least one task was
+stalled for memory over the kernel's 10-second moving average. It is already a
+percentage (0.04 means 0.04%). Unavailable readings are omitted, not zero-filled.
+These fields are available to custom searches in either mode.
 
 ## Install
 

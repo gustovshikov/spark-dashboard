@@ -430,6 +430,11 @@ pub struct MemoryMetrics {
     pub used_bytes: u64,
     pub available_bytes: u64,
     pub cached_bytes: u64,
+    /// Host swap, not the inference scheduler's swapped requests.
+    pub swap_total_bytes: Option<u64>,
+    pub swap_used_bytes: Option<u64>,
+    /// Linux memory PSI `some avg10`, already a percentage. None without PSI.
+    pub pressure_some_avg10_percent: Option<f32>,
     pub gpu_estimated_bytes: Option<u64>,
     pub gpu_memory_total_bytes: Option<u64>,
     pub gpu_memory_used_bytes: Option<u64>,
