@@ -1317,14 +1317,27 @@ fn register_detection<'a>(
     let key = (d.engine_type.clone(), d.endpoint.clone());
     // The adapter owns its launch hint. Only disjoint, known server PID
     // sets prove a new launch; Docker and host scans can name it differently.
-    if !overrides.contains(&key)
-        && !d.server_pids.is_empty()
-        && engine_map.get(&key).is_some_and(|s| {
-            !s.server_pids.is_empty() && !s.server_pids.iter().any(|p| d.server_pids.contains(p))
-        })
-    {
-        engine_map.remove(&key);
-        discovered_keys.remove(&d.endpoint);
+    if let Some(state) = engine_map.get_mut(&key).filter(|s| {
+        !d.server_pids.is_empty()
+            && !s.server_pids.is_empty()
+            && !s.server_pids.iter().any(|p| d.server_pids.contains(p))
+    }) {
+        if overrides.contains(&key) {
+            // An override pins the registration, not the process. Keep its
+            // hint and credentials, but start fresh model and rate windows.
+            state.adapter = create_adapter(
+                d.engine_type.clone(),
+                d.endpoint.clone(),
+                client.clone(),
+                state.model_hint.clone(),
+                state.api_key.clone(),
+            );
+            state.invalidate_model_cache();
+            state.launch_generation = next_launch_generation();
+        } else {
+            engine_map.remove(&key);
+            discovered_keys.remove(&d.endpoint);
+        }
     }
     if let Some(key) = &d.api_key {
         discovered_keys.insert(d.endpoint.clone(), key.clone());
