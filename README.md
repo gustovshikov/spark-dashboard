@@ -808,8 +808,16 @@ the layout document never carries the token.
   gap in the index is the outage. GPU events are the exception: they are the
   page-worthy data, buffered (cap 1000, oldest dropped) and flushed on
   recovery.
-- **Idle hosts export nothing.** The silent gap is the record of idleness;
-  GPU events are never idle-gated.
+- **Idle samples are skipped by default.** Set `SPARK_DASHBOARD_HEC_INCLUDE_IDLE=1`
+  to keep a continuous baseline at the cost of more ingestion. GPU events are
+  never idle-gated. `SPARK_DASHBOARD_HEC_PRECISE=1` keeps up to three decimal
+  places instead of rounding existing measurements to integers.
+- **For bursty workloads**, use `window_tokens_per_sec` and
+  `window_prompt_tokens_per_sec` in either HEC format. These use the change in
+  cumulative counters between successive exports divided by the elapsed engine
+  sample time, with up to three decimal places. The first sample, repeated
+  timestamps, missing counters and counter resets yield no corresponding rate.
+  `tokens_per_sec` still describes the latest engine poll.
 - **The version is in Splunk too — once per start.** On the first successful
   contact after startup the exporter writes one `spark_dashboard_startup`
   event to the events index carrying `spark_dashboard_version`, `hostname` and
