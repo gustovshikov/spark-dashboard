@@ -78,6 +78,11 @@ export interface MemoryMetrics {
   used_bytes: number
   available_bytes: number
   cached_bytes: number
+  /** Host swap; older collectors omit these, unavailable readings are null. */
+  swap_total_bytes?: number | null
+  swap_used_bytes?: number | null
+  /** Linux memory PSI some avg10, already a percentage. */
+  pressure_some_avg10_percent?: number | null
   gpu_estimated_bytes: number | null
   gpu_memory_total_bytes: number | null
   gpu_memory_used_bytes: number | null

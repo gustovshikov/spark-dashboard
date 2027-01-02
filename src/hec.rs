@@ -563,6 +563,18 @@ fn host_fields(snapshot: &MetricsSnapshot) -> Map<String, Value> {
         "metric_name:memory.available_bytes".to_string(),
         Value::from(snapshot.memory.available_bytes as f64),
     );
+    if let Some(total) = snapshot.memory.swap_total_bytes {
+        fields.insert("metric_name:memory.swap_total_bytes".into(), total.into());
+    }
+    if let Some(used) = snapshot.memory.swap_used_bytes {
+        fields.insert("metric_name:memory.swap_used_bytes".into(), used.into());
+    }
+    if let Some(pressure) = snapshot.memory.pressure_some_avg10_percent {
+        fields.insert(
+            "metric_name:memory.pressure_some_avg10_percent".into(),
+            pressure.into(),
+        );
+    }
     fields.insert(
         "metric_name:disk.read_bytes_per_sec".to_string(),
         Value::from(snapshot.disk.read_bytes_per_sec as f64),
@@ -769,11 +781,14 @@ fn metric_event(
         "index": index,
     });
     let body = event.as_object_mut().expect("json! object");
-    // Preserve sub-token rates without changing legacy fields.
+    // Preserve sub-token rates and small PSI values without changing legacy fields.
     let fields: Map<String, Value> = fields
         .into_iter()
         .map(|(key, value)| {
-            let number = if precise || key.starts_with("metric_name:window_") {
+            let number = if precise
+                || key.starts_with("metric_name:window_")
+                || key == "metric_name:memory.pressure_some_avg10_percent"
+            {
                 decimal_metric_value(value)
             } else {
                 integer_metric_value(value)
@@ -1555,6 +1570,9 @@ mod tests {
                 used_bytes: 4,
                 available_bytes: 6,
                 cached_bytes: 0,
+                swap_total_bytes: None,
+                swap_used_bytes: None,
+                pressure_some_avg10_percent: None,
                 gpu_estimated_bytes: None,
                 gpu_memory_total_bytes: None,
                 gpu_memory_used_bytes: None,
@@ -2001,6 +2019,68 @@ mod tests {
         // time arrives as a whole millisecond now, so the trade-off stays
         // visible here rather than surprising someone mid-dashboard.
         assert_eq!(inner["inter_token_latency_ms"], 4);
+    }
+
+    #[test]
+    fn host_memory_pressure_and_swap_survive_both_hec_modes() {
+        let snap = snapshot(|s| {
+            s.engines = vec![engine_with(Some(1), Some(0))];
+            s.memory.swap_total_bytes = Some(8 << 30);
+            s.memory.swap_used_bytes = Some(48 << 20);
+            s.memory.pressure_some_avg10_percent = Some(0.04);
+        });
+        let events = build_metric_events(&snap, "host", "main", MetricMode::Events);
+        let event = &events[0]["event"];
+        assert_eq!(event["inference_engine"], "vllm");
+        assert_eq!(event["memory_swap_total_bytes"], 8_u64 << 30);
+        assert_eq!(event["memory_swap_used_bytes"], 48 << 20);
+        assert_eq!(event["memory_pressure_some_avg10_percent"], 0.04);
+        assert!(event.get("swapped_requests").is_none());
+
+        let metrics = build_metric_events(&snap, "host", "metrics", MetricMode::Metrics);
+        let fields = &metrics[0]["fields"];
+        assert_eq!(fields["metric_name:memory.swap_total_bytes"], 8_u64 << 30);
+        assert_eq!(fields["metric_name:memory.swap_used_bytes"], 48 << 20);
+        assert_eq!(
+            fields["metric_name:memory.pressure_some_avg10_percent"],
+            0.04
+        );
+    }
+
+    #[test]
+    fn host_memory_missing_readings_are_not_reported_as_zero() {
+        let mut snap = snapshot(|_| {});
+        let events = build_metric_events(&snap, "host", "main", MetricMode::Events);
+        let event = &events[0]["event"];
+        assert!(event.get("memory_pressure_some_avg10_percent").is_none());
+        assert!(event.get("memory_swap_total_bytes").is_none());
+        assert!(event.get("memory_swap_used_bytes").is_none());
+        let metrics = build_metric_events(&snap, "host", "main", MetricMode::Metrics);
+        for key in [
+            "swap_total_bytes",
+            "swap_used_bytes",
+            "pressure_some_avg10_percent",
+        ] {
+            assert!(metrics[0]["fields"]
+                .get(format!("metric_name:memory.{key}"))
+                .is_none());
+        }
+        snap.memory.swap_total_bytes = Some(0);
+        snap.memory.swap_used_bytes = Some(0);
+        snap.memory.pressure_some_avg10_percent = Some(0.0);
+        let events = build_metric_events(&snap, "host", "main", MetricMode::Events);
+        let event = &events[0]["event"];
+        assert_eq!(event["memory_swap_total_bytes"], 0);
+        assert_eq!(event["memory_swap_used_bytes"], 0);
+        assert_eq!(event["memory_pressure_some_avg10_percent"], 0);
+        let metrics = build_metric_events(&snap, "host", "main", MetricMode::Metrics);
+        for key in [
+            "swap_total_bytes",
+            "swap_used_bytes",
+            "pressure_some_avg10_percent",
+        ] {
+            assert_eq!(metrics[0]["fields"][format!("metric_name:memory.{key}")], 0);
+        }
     }
 
     #[test]
