@@ -426,17 +426,14 @@ struct TokenSample {
 
 impl TokenSample {
     fn push_rates(&self, old: &Self, fields: &mut Map<String, Value>) {
-        if self.launch_generation != old.launch_generation || old.ms == 0 {
-            return;
-        }
-        if self.ms == old.ms {
-            // A faster host tick can repeat an engine poll. Don't let the
-            // per-poll fallback count that same throughput a second time.
+        if self.launch_generation != old.launch_generation || (self.ms != 0 && self.ms == old.ms) {
+            // Neither a new launch nor a repeated poll has a continuous
+            // interval here. Do not publish an untrusted per-poll fallback.
             fields.remove("metric_name:tokens_per_sec");
             fields.remove("metric_name:prompt_tokens_per_sec");
             return;
         }
-        if self.ms < old.ms {
+        if old.ms == 0 || self.ms < old.ms {
             return;
         }
         let counters = [
@@ -495,7 +492,7 @@ fn build_samples(
             );
             let sample = TokenSample {
                 launch_generation: engine.launch_generation,
-                ms: engine.sampled_at_ms,
+                ms: engine.sampled_mono_ms,
                 generated: metrics.total_generation_tokens,
                 prompt: metrics.total_prompt_tokens,
             };
@@ -605,12 +602,12 @@ fn push_engine_metrics(fields: &mut Map<String, Value>, metrics: &EngineMetrics)
     push_opt(
         fields,
         &format!("{prefix}req_running"),
-        metrics.active_requests.map(|v| v as f64),
+        metrics.active_requests,
     );
     push_opt(
         fields,
         &format!("{prefix}req_waiting"),
-        metrics.queued_requests.map(|v| v as f64),
+        metrics.queued_requests,
     );
     push_opt(
         fields,
@@ -632,17 +629,17 @@ fn push_engine_metrics(fields: &mut Map<String, Value>, metrics: &EngineMetrics)
     push_opt(
         fields,
         &format!("{prefix}total_requests"),
-        metrics.total_requests.map(|v| v as f64),
+        metrics.total_requests,
     );
     push_opt(
         fields,
         &format!("{prefix}swapped_requests"),
-        metrics.swapped_requests.map(|v| v as f64),
+        metrics.swapped_requests,
     );
     push_opt(
         fields,
         &format!("{prefix}preemptions_total"),
-        metrics.preemptions_total.map(|v| v as f64),
+        metrics.preemptions_total,
     );
     // Cache & Speculative Decoding card.
     push_opt(
@@ -658,7 +655,7 @@ fn push_engine_metrics(fields: &mut Map<String, Value>, metrics: &EngineMetrics)
     push_opt(
         fields,
         &format!("{prefix}prefix_cache_queries_total"),
-        metrics.prefix_cache_queries_total.map(|v| v as f64),
+        metrics.prefix_cache_queries_total,
     );
     push_opt(
         fields,
@@ -678,12 +675,17 @@ fn push_engine_metrics(fields: &mut Map<String, Value>, metrics: &EngineMetrics)
     push_opt(
         fields,
         &format!("{prefix}spec_decode_accepted_tokens_total"),
-        metrics.spec_decode_accepted_tokens_total.map(|v| v as f64),
+        metrics.spec_decode_accepted_tokens_total,
     );
     push_opt(
         fields,
         &format!("{prefix}spec_decode_draft_tokens_total"),
-        metrics.spec_decode_draft_tokens_total.map(|v| v as f64),
+        metrics.spec_decode_draft_tokens_total,
+    );
+    push_opt(
+        fields,
+        &format!("{prefix}spec_decode_drafts_total"),
+        metrics.spec_decode_drafts_total,
     );
     // Throughput cards: prefill (prompt) and decode (generation) live
     // rates, running averages, per-request averages, and cumulative totals
@@ -707,7 +709,7 @@ fn push_engine_metrics(fields: &mut Map<String, Value>, metrics: &EngineMetrics)
     push_opt(
         fields,
         &format!("{prefix}total_prompt_tokens"),
-        metrics.total_prompt_tokens.map(|v| v as f64),
+        metrics.total_prompt_tokens,
     );
     push_opt(
         fields,
@@ -722,7 +724,7 @@ fn push_engine_metrics(fields: &mut Map<String, Value>, metrics: &EngineMetrics)
     push_opt(
         fields,
         &format!("{prefix}total_generation_tokens"),
-        metrics.total_generation_tokens.map(|v| v as f64),
+        metrics.total_generation_tokens,
     );
     // Latency card fields not covered by the original six, plus the
     // SLO goodput card. Percentile and raw histogram fields stay UI-only
@@ -862,9 +864,9 @@ fn engine_type_name(engine_type: &EngineType) -> String {
         .to_lowercase()
 }
 
-fn push_opt(map: &mut Map<String, Value>, key: &str, value: Option<f64>) {
+fn push_opt(map: &mut Map<String, Value>, key: &str, value: Option<impl Into<Value>>) {
     if let Some(v) = value {
-        map.insert(key.to_string(), Value::from(v));
+        map.insert(key.to_string(), v.into());
     }
 }
 
@@ -1616,6 +1618,7 @@ mod tests {
     fn engine_with(active: Option<u64>, queued: Option<u64>) -> EngineSnapshot {
         EngineSnapshot {
             sampled_at_ms: 0,
+            sampled_mono_ms: 0,
             launch_generation: 0,
             api_key_source: None,
             metric_groups: crate::engines::MetricGroup::all(),
@@ -2052,6 +2055,16 @@ mod tests {
         assert!(event.get("memory_pressure_some_avg10_percent").is_none());
         assert!(event.get("memory_swap_total_bytes").is_none());
         assert!(event.get("memory_swap_used_bytes").is_none());
+        let metrics = build_metric_events(&snap, "host", "main", MetricMode::Metrics);
+        for key in [
+            "swap_total_bytes",
+            "swap_used_bytes",
+            "pressure_some_avg10_percent",
+        ] {
+            assert!(metrics[0]["fields"]
+                .get(format!("metric_name:memory.{key}"))
+                .is_none());
+        }
         snap.memory.swap_total_bytes = Some(0);
         snap.memory.swap_used_bytes = Some(0);
         snap.memory.pressure_some_avg10_percent = Some(0.0);
@@ -2060,6 +2073,14 @@ mod tests {
         assert_eq!(event["memory_swap_total_bytes"], 0);
         assert_eq!(event["memory_swap_used_bytes"], 0);
         assert_eq!(event["memory_pressure_some_avg10_percent"], 0);
+        let metrics = build_metric_events(&snap, "host", "main", MetricMode::Metrics);
+        for key in [
+            "swap_total_bytes",
+            "swap_used_bytes",
+            "pressure_some_avg10_percent",
+        ] {
+            assert_eq!(metrics[0]["fields"][format!("metric_name:memory.{key}")], 0);
+        }
     }
 
     #[test]
@@ -2227,6 +2248,25 @@ mod tests {
         assert_eq!(second["metric_name:cpu.utilization_pct"], 13);
     }
 
+    #[test]
+    fn exact_lifetime_counts_survive_export() {
+        let mut fields = Map::new();
+        let metrics = EngineMetrics {
+            spec_decode_drafts_total: Some(u64::MAX - 1),
+            total_generation_tokens: Some((1_u64 << 53) + 1),
+            ..Default::default()
+        };
+        push_engine_metrics(&mut fields, &metrics);
+        assert_eq!(
+            fields["metric_name:spec_decode_drafts_total"].as_u64(),
+            metrics.spec_decode_drafts_total
+        );
+        assert_eq!(
+            fields["metric_name:total_generation_tokens"].as_u64(),
+            metrics.total_generation_tokens
+        );
+    }
+
     /// The Requests and Cache & Speculative Decoding cards are now part of
     /// the exported surface: every field they display must be present in the
     /// metric event when the engine reports it.
@@ -2247,6 +2287,7 @@ mod tests {
                     spec_decode_mean_acceptance_length: Some(1.9),
                     spec_decode_accepted_tokens_total: Some(1500),
                     spec_decode_draft_tokens_total: Some(2000),
+                    spec_decode_drafts_total: Some(800),
                     ..EngineMetrics::default()
                 }),
                 ..engine_with(Some(4), Some(0))
@@ -2269,6 +2310,7 @@ mod tests {
             1500.0
         );
         assert_eq!(inner["metric_name:spec_decode_draft_tokens_total"], 2000);
+        assert_eq!(inner["metric_name:spec_decode_drafts_total"], 800);
     }
 
     /// The Prefill/Decode throughput, Latency, and SLO Goodput cards are part
@@ -2335,6 +2377,7 @@ mod tests {
             "spec_decode_mean_acceptance_length",
             "spec_decode_accepted_tokens_total",
             "spec_decode_draft_tokens_total",
+            "spec_decode_drafts_total",
         ] {
             assert!(
                 inner
@@ -2671,6 +2714,7 @@ mod tests {
             ] {
                 let mut engine = engine_with(Some(1), Some(0));
                 engine.sampled_at_ms = ms;
+                engine.sampled_mono_ms = ms;
                 let m = engine.metrics.as_mut().unwrap();
                 m.total_generation_tokens = Some(generated);
                 m.total_prompt_tokens = Some(prompt);
@@ -2716,12 +2760,108 @@ mod tests {
     }
 
     #[test]
+    fn export_windows_keep_identical_models_separate_when_endpoints_reorder() {
+        let mut window = ExportWindow::default();
+        for tick in [1, 2] {
+            let snap = snapshot(|s| {
+                for (port, rate) in [(8000, 10), (8001, 20)] {
+                    let mut engine = engine_with(Some(1), Some(0));
+                    engine.endpoint = format!("http://127.0.0.1:{port}");
+                    engine.model = Some(ModelInfo::named("same"));
+                    engine.sampled_mono_ms = tick * 1000;
+                    engine.metrics.as_mut().unwrap().total_generation_tokens = Some(tick * rate);
+                    s.engines.push(engine);
+                }
+                if tick == 2 {
+                    s.engines.reverse();
+                }
+            });
+            let events =
+                build_samples(&snap, "host", "main", MetricMode::Events, Some(&mut window));
+            if tick == 2 {
+                assert_eq!(events[0]["event"]["window_tokens_per_sec"], 20);
+                assert_eq!(events[1]["event"]["window_tokens_per_sec"], 10);
+            }
+        }
+    }
+
+    #[test]
+    fn export_windows_use_monotonic_time_even_when_wall_time_jumps() {
+        for (mode, body, key) in [
+            (MetricMode::Events, "event", "window_tokens_per_sec"),
+            (
+                MetricMode::Metrics,
+                "fields",
+                "metric_name:window_tokens_per_sec",
+            ),
+        ] {
+            let mut window = ExportWindow::default();
+            for (wall, elapsed, total) in [
+                (1000, 1, 0),
+                (1100, 1001, 100),
+                (10000, 2001, 200),
+                (500, 3001, 300),
+            ] {
+                let mut wire = serde_json::to_value(engine_with(Some(1), Some(0))).unwrap();
+                wire["sampled_at_ms"] = json!(wall);
+                wire["sampled_mono_ms"] = json!(elapsed);
+                wire["metrics"]["total_generation_tokens"] = json!(total);
+                let snap = snapshot(|s| s.engines.push(serde_json::from_value(wire).unwrap()));
+                let events = build_samples(&snap, "host", "main", mode, Some(&mut window));
+                let fields = &events[0][body];
+                if total == 0 {
+                    assert!(fields.get(key).is_none());
+                } else {
+                    assert_eq!(fields[key], 100, "wall clock {wall}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn export_does_not_fall_back_to_a_rate_across_generations() {
+        for (mode, body, prefix) in [
+            (MetricMode::Events, "event", ""),
+            (MetricMode::Metrics, "fields", "metric_name:"),
+        ] {
+            let mut window = ExportWindow::default();
+            for (tick, generation) in [(1, 1), (2, 2), (3, 2)] {
+                let mut engine = engine_with(Some(1), Some(0));
+                engine.launch_generation = generation;
+                engine.sampled_mono_ms = tick * 1000;
+                let metrics = engine.metrics.as_mut().unwrap();
+                metrics.total_generation_tokens = Some(tick * 50);
+                metrics.total_prompt_tokens = Some(tick * 10);
+                metrics.tokens_per_sec = Some(50.0);
+                metrics.prompt_tokens_per_sec = Some(10.0);
+                let snap = snapshot(|s| s.engines.push(engine));
+                let events = build_samples(&snap, "host", "main", mode, Some(&mut window));
+                let fields = &events[0][body];
+                for (name, expected) in [("tokens_per_sec", 50), ("prompt_tokens_per_sec", 10)] {
+                    let poll = format!("{prefix}{name}");
+                    let rate = format!("{prefix}window_{name}");
+                    if tick == 2 {
+                        assert!(fields.get(&poll).is_none(), "cross-launch fallback {poll}");
+                        assert!(fields.get(&rate).is_none());
+                    } else {
+                        assert_eq!(fields[poll], expected);
+                        if tick == 3 {
+                            assert_eq!(fields[rate], expected);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn export_window_skips_a_same_model_restart_between_host_ticks() {
         let mut window = ExportWindow::default();
         let mut export = |ms, generation, total| {
             let mut engine = engine_with(Some(1), Some(0));
             engine.model = Some(ModelInfo::named("same"));
             engine.sampled_at_ms = ms;
+            engine.sampled_mono_ms = ms;
             let metrics = engine.metrics.as_mut().unwrap();
             metrics.total_generation_tokens = Some(total);
             metrics.total_prompt_tokens = Some(total);

@@ -15,6 +15,7 @@ use crate::engines::endpoints::{self, SharedAdoptedEndpoints};
 use crate::engines::keys::{self, SharedEngineKeys};
 use crate::hec::{self, SharedExportStatus, SharedHecConfig};
 use crate::sinks::{self, SharedLocalStatus, SharedSinksConfig, SinkPaths};
+use crate::RouterOptions;
 
 #[derive(Embed)]
 #[folder = "frontend/dist"]
@@ -92,22 +93,13 @@ impl FromRef<AppState> for broadcast::Sender<String> {
     }
 }
 
+/// Default dashboard for HTTP and healthcheck tests, independent of ambient env.
+#[cfg(test)]
 pub fn create_router(state: AppState) -> Router {
-    let options = RouterOptions {
-        export_only: std::env::var("SPARK_DASHBOARD_EXPORT_ONLY").as_deref() == Ok("1"),
-        #[cfg(target_os = "linux")]
-        log_viewer: crate::logs::is_log_viewer_enabled(),
-    };
-    build_router(state, options)
+    build_router(state, RouterOptions::default())
 }
 
-struct RouterOptions {
-    export_only: bool,
-    #[cfg(target_os = "linux")]
-    log_viewer: bool,
-}
-
-fn build_router(state: AppState, options: RouterOptions) -> Router {
+pub fn build_router(state: AppState, options: RouterOptions) -> Router {
     // An unattended exporter gets an explicit allowlist, never the SPA fallback,
     // configuration, test endpoints or either WebSocket.
     if options.export_only {
@@ -181,7 +173,7 @@ fn build_router(state: AppState, options: RouterOptions) -> Router {
     // Gated behind --enable-log-viewer so deployments can opt out of
     // exposing unauthenticated container logs.
     #[cfg(target_os = "linux")]
-    if options.log_viewer {
+    if options.enable_log_viewer {
         router = router.route("/ws/logs", get(crate::logs::ws_logs_handler));
     }
 
@@ -875,7 +867,7 @@ mod tests {
         let options = RouterOptions {
             export_only,
             #[cfg(target_os = "linux")]
-            log_viewer: true,
+            enable_log_viewer: true,
         };
         spawn_with(state_dir, |state| build_router(state, options)).await
     }
@@ -1030,11 +1022,63 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn export_only_serves_only_health_status_and_version_even_with_logs_enabled() {
-        use reqwest::{Method, StatusCode};
+    async fn export_only_env_selects_routes_with_log_viewer_requested() {
+        use clap::Parser;
+        use reqwest::StatusCode;
 
         let dir = tempfile::tempdir().unwrap();
+        for (value, restricted) in [
+            (Some("true"), true),
+            (Some("1"), true),
+            (Some("YES"), true),
+            (Some("on"), true),
+            (Some("false"), false),
+            (Some("0"), false),
+            (Some("no"), false),
+            (Some("OFF"), false),
+            (None, false),
+        ] {
+            let base = spawn_with(dir.path(), |state| {
+                const EXPORT_ONLY: &str = "SPARK_DASHBOARD_EXPORT_ONLY";
+                crate::tests::with_env_vars(
+                    &[
+                        (EXPORT_ONLY, value.unwrap_or_default()),
+                        ("SPARK_DASHBOARD_ENABLE_LOG_VIEWER", "1"),
+                    ],
+                    || {
+                        if value.is_none() {
+                            std::env::remove_var(EXPORT_ONLY);
+                        }
+                        let args = crate::Cli::try_parse_from(["spark-dashboard"]).unwrap().run;
+                        assert_eq!(args.routes.export_only, restricted, "{value:?}");
+                        #[cfg(target_os = "linux")]
+                        assert!(args.routes.enable_log_viewer);
+                        build_router(state, args.routes)
+                    },
+                )
+            })
+            .await;
+            if restricted {
+                check_export_only_routes(&base).await;
+            } else {
+                let dashboard = reqwest::get(format!("{base}/api/dashboard")).await.unwrap();
+                assert_eq!(dashboard.status(), StatusCode::NO_CONTENT, "{value:?}");
+                #[cfg(target_os = "linux")]
+                check_websocket_origin(&base, "/ws/logs").await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn export_only_serves_only_health_status_and_version_even_with_logs_enabled() {
+        let dir = tempfile::tempdir().unwrap();
         let base = spawn_with_logs(dir.path(), true).await;
+        check_export_only_routes(&base).await;
+    }
+
+    async fn check_export_only_routes(base: &str) {
+        use reqwest::{Method, StatusCode};
+
         let client = reqwest::Client::new();
         for path in ["/healthz", "/api/export-status", "/api/version"] {
             let url = format!("{base}{path}");

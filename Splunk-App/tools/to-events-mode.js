@@ -9,17 +9,10 @@
  * dialog has one plain JSON event per sample in an ordinary index, where
  * `mstats` answers nothing at all.
  *
- * So this rewrites ONLY the data layer, and only the parts that name a metric:
- *
- *   | mstats avg(gpu0.utilization_pct) AS util, … , span=10s
- *     where index=ai-perf earliest=-10m
- *   → | search index=main sourcetype=spark_dashboard earliest=-10m
- *     | bin _time span=10s | stats avg(gpu0_utilization_pct) AS util, … by _time
- *
- * Dimension filters in the mstats WHERE clause carry over into the search
- * line: engine metrics name their identity in the `inference_engine` and
- * `model` fields on the event, not in the metric name, so the engine
- * base's `AND inference_engine=vllm` becomes a plain search term.
+ * The hardware base uses avg; the engine base groups sums and counts by
+ * model to keep unresolved engine samples under All. Events can filter the
+ * original rows and average directly. Both modes use their native commands
+ * for dropdown discovery, liveness and the retained counter estimate.
  *
  * The alias after `AS` is preserved verbatim, so the 16 `ds.chain` sources
  * (`| fields _time, util`), the 84 visualizations and the whole absolute layout
@@ -27,25 +20,10 @@
  * (`metric_name:gpu0.utilization_pct` → `gpu0_utilization_pct` — see
  * `src/hec.rs::event_field_name`), which is the contract between the two.
  *
- * The three sources that are not wide aggregates (the generated-token tile,
- * the data-feed pill and the HEC pill) are rewritten by hand below.
- *
- * Outputs (the canonical file is never modified):
- *   dashboards/spark-dashboard-events.json            # canonical JSON for the twin
- *   app/.../views/spark_dashboard_events.xml          # installable events view
- *   app/.../views/spark_dashboard.xml                 # installable metrics view
- *
- * Both installable views are re-emitted here so the app tree can never drift
- * from the two dashboard JSONs by hand.
- *
- * The engine/model **dropdown inputs** are copied verbatim apart from their
- * index: their option lists are plain searches (`stats count by
- * inference_engine`), which work in both modes because a metric event carries
- * `inference_engine`/`model` as searchable dimension fields too.
- *
- * Env: EVENTS_INDEX (default "ai-perf-events") — the index the exporter's
- * events mode writes to; SOURCETYPE is fixed by the exporter
- * (`spark_dashboard`).
+ * Env: METRICS_INDEX (default "metrics"), EVENTS_INDEX (default "main").
+ * The GPU table uses EVENTS_INDEX in either mode. Write both XML views and
+ * their JSON definitions; when customized, emit a separate Metrics JSON
+ * rather than modifying the canonical definition.
  */
 const fs = require('fs');
 const path = require('path');
@@ -54,31 +32,30 @@ const ROOT = path.resolve(__dirname, '..');
 const SRC = path.join(ROOT, 'dashboards/spark-dashboard.json');
 const OUT = path.join(ROOT, 'dashboards/spark-dashboard-events.json');
 const VIEW = path.join(ROOT, 'app/spark_dashboard/default/data/ui/views/spark_dashboard_events.xml');
-const EVENTS_INDEX = process.env.EVENTS_INDEX || 'ai-perf-events';
+const METRICS_OUT = path.join(ROOT, 'dashboards/spark-dashboard-metrics.generated.json');
+function indexName(key, fallback) {
+  const value = process.env[key] ?? fallback;
+  if (!/^[a-zA-Z0-9_][a-zA-Z0-9_-]*$/.test(value)) throw new Error(`Invalid ${key}: expected a single index name`);
+  return value;
+}
+const METRICS_INDEX = indexName('METRICS_INDEX', 'metrics');
+const EVENTS_INDEX = indexName('EVENTS_INDEX', 'main');
 const SOURCETYPE = 'spark_dashboard';
 
 /** `gpu0.utilization_pct` → `gpu0_utilization_pct` (the exporter's flatten). */
 const flat = (metric) => metric.replace(/\./g, '_');
 
-/**
- * Dimension filters from the canonical mstats WHERE clause — e.g.
- * `AND inference_engine=vllm`. The events twin carries them into its search
- * line as ordinary search terms; `index`/`earliest`/`latest`/`span` are
- * time/index options, not dimensions.
- */
-function dimensionFilters(query) {
-  const options = new Set(['index', 'earliest', 'latest', 'span']);
-  return [...query.matchAll(/\bAND\s+(\w+)=("[^"]*"|\S+)/g)]
-    .map((m) => [m[1], m[2]])
-    .filter(([name]) => !options.has(name))
-    .map(([name, value]) => `${name}=${value}`);
-}
+// A wildcard search on model would discard samples with no model yet. Require
+// an engine, then compare a quoted dropdown value as a literal in eval syntax.
+const ENGINE = 'inference_engine=$engine|s$';
+const MODEL = '| where $model|s$="*" OR model=$model|s$';
+
 /**
  * A wide `mstats avg(m) AS a, …` aggregate becomes a bucketed `stats` over the
  * flattened names. `by _time` is what keeps the chain sources' `_time` column.
  */
-function wideAggregate({ span, earliest, pairs, tail, filters = [] }) {
-  const terms = [...filters, `earliest=${earliest}`].join(' ');
+function wideAggregate({ span, earliest, pairs, tail, engine }) {
+  const terms = engine ? `${ENGINE} earliest=${earliest} ${MODEL}` : `earliest=${earliest}`;
   const source = `| search index=${EVENTS_INDEX} sourcetype=${SOURCETYPE} ${terms}`;
   // Events have both readings on the same row. Choose the window before
   // averaging so old collectors still contribute in a mixed bucket. Zero
@@ -96,21 +73,26 @@ function wideAggregate({ span, earliest, pairs, tail, filters = [] }) {
 
 const AVG_PAIRS = /avg\(([^)]+)\)\s+AS\s+(\w+)/g;
 
-function parsePairs(query) {
+// Metrics aggregates by model before filtering, then recombines sums and
+// per-field counts. Events can average the matching samples directly.
+const SUM_PAIRS = /sum\(([^)]+)\)\s+AS\s+s_(\w+)/g;
+
+function parsePairs(query, engine) {
   const pairs = [];
-  for (const match of query.matchAll(AVG_PAIRS)) pairs.push([match[1].trim(), match[2]]);
+  for (const [, metric, alias] of query.matchAll(engine ? SUM_PAIRS : AVG_PAIRS)) {
+    if (engine && !query.includes(`count(${metric}) AS n_${alias}`)) {
+      throw new Error(`ds_base_engine: missing count for ${alias}`);
+    }
+    pairs.push([metric.trim(), alias]);
+  }
+  if (!pairs.length) throw new Error('No metrics found in base query');
   return pairs;
 }
 
-/**
- * id → rewritten query. Anything absent from this map is copied verbatim.
- * NON_MSTATS also reaches the switch for sources that are already searches
- * but still name the metrics index and must follow EVENTS_INDEX.
- */
-const NON_MSTATS = new Set(['ds_events', 'ds_input_engines', 'ds_input_models']);
+// GPU events already use the configured events index in both modes.
 function rewrite(id, source) {
   const query = source.options.query;
-  if (!/\bmstats\b/i.test(query) && !NON_MSTATS.has(id)) return query;
+  if (!/(?:^|\|)\s*mstats\b/i.test(query)) return query;
 
   const span = query.match(/span=(\w+)/)?.[1] ?? '10s';
   const earliest = query.match(/earliest=(-?\w+)/)?.[1] ?? '-10m';
@@ -121,14 +103,10 @@ function rewrite(id, source) {
       return wideAggregate({
         span,
         earliest,
-        pairs: parsePairs(query),
-        filters: dimensionFilters(query),
+        pairs: parsePairs(query, id === 'ds_base_engine'),
+        engine: id === 'ds_base_engine',
         tail: '| eval ref_time=now()',
       });
-
-    case 'ds_events':
-      // GPU events always ride the events index, in either mode.
-      return query.replace(/\bindex=main\b/, () => `index=${EVENTS_INDEX}`);
 
     case 'ds_input_engines':
       return (
@@ -138,37 +116,38 @@ function rewrite(id, source) {
 
     case 'ds_input_models':
       return (
-        `| search index=${EVENTS_INDEX} sourcetype=${SOURCETYPE} inference_engine=$engine$ earliest=-7d` +
+        `| search index=${EVENTS_INDEX} sourcetype=${SOURCETYPE} ${ENGINE} earliest=-7d` +
         ' | stats count by model | fields model | sort model'
       );
 
     case 'ds_sv_feed':
       // A selected engine can be reporting during warmup without a decode rate.
       // The filters exclude host-only samples and connectivity heartbeats.
-      // The dropdown tokens arrive as `$engine$`/`$model$` from the inputs.
       return (
-        `| search index=${EVENTS_INDEX} sourcetype=${SOURCETYPE} inference_engine=$engine$ model=$model$ earliest=-3m` +
+        `| search index=${EVENTS_INDEX} sourcetype=${SOURCETYPE} ${ENGINE} earliest=-3m ${MODEL}` +
         ' | stats count AS c' +
         ' | eval status=if(c>0,"live","down")'
       );
 
-    case 'ds_sv_hec':
+    case 'ds_sv_hec': {
+      const start = query.indexOf(' | stats latest(_time)');
+      if (start < 0) throw new Error(`${id}: missing heartbeat pipeline`);
       // The connectivity heartbeat is an event carrying
       // spark_dashboard_connectivity_test in this mode (src/hec.rs).
       return (
         `| search index=${EVENTS_INDEX} sourcetype=${SOURCETYPE} spark_dashboard_connectivity_test=* earliest=-1h` +
-        ' | eval ref_time=now()' +
-        ' | stats count AS c, latest(_time) AS last_seen, max(ref_time) AS ref_time' +
-        ' | eval status=if(c=0,"unconfigured",if(ref_time-last_seen>180,"down","live"))'
+        query.slice(start)
       );
+    }
 
     case 'ds_eRZ5qtxj': {
       // Keep the canonical per-series reset logic; only the input differs.
       const tail = query.slice(query.indexOf('\n'));
       if (!tail.startsWith('\n| where ')) throw new Error(`${id}: missing counter pipeline`);
       return (
-        `| search index=${EVENTS_INDEX} sourcetype=${SOURCETYPE} inference_engine=$engine$ model=$model$ total_generation_tokens=*` +
-        ' | fields _time host inference_engine model total_generation_tokens' + tail
+        `| search index=${EVENTS_INDEX} sourcetype=${SOURCETYPE} ${ENGINE} total_generation_tokens=* ${MODEL}` +
+        ' | eval host=coalesce(host,"__spark_missing__"), model=coalesce(model,"__spark_missing__")' +
+        ' | bin _time span=1s | stats max(total_generation_tokens) AS total_generation_tokens BY _time host inference_engine model' + tail
       );
     }
 
@@ -212,8 +191,13 @@ function viewXml(def, name) {
 `;
 }
 
-const SRC_RAW = fs.readFileSync(SRC, 'utf8');
-const dash = JSON.parse(SRC_RAW);
+const metrics = JSON.parse(fs.readFileSync(SRC, 'utf8'));
+for (const [id, source] of Object.entries(metrics.dataSources)) {
+  if (source.type !== 'ds.search') continue;
+  const index = id === 'ds_events' ? EVENTS_INDEX : METRICS_INDEX;
+  source.options.query = source.options.query.replace(/\bindex=\S+/, () => `index=${index}`);
+}
+const dash = JSON.parse(JSON.stringify(metrics));
 // shortcut: only the leading "| fields" list of each chain is checked; a chain
 // that names fields only inside stats/eval is not validated here.
 assertChainFieldsResolve(dash);
@@ -235,9 +219,15 @@ fs.writeFileSync(OUT, JSON.stringify(dash, null, 2) + '\n');
 fs.mkdirSync(path.dirname(VIEW), { recursive: true });
 fs.writeFileSync(VIEW, viewXml(dash, 'Spark Dashboard')); // nav default
 const CANON_VIEW = path.join(ROOT, 'app/spark_dashboard/default/data/ui/views/spark_dashboard.xml');
-fs.writeFileSync(CANON_VIEW, viewXml(JSON.parse(SRC_RAW), 'Spark Dashboard (Metrics)'));
+fs.writeFileSync(CANON_VIEW, viewXml(metrics, 'Spark Dashboard (Metrics)'));
+// Never write site settings into the source. Keep an existing generated copy
+// in sync when reverting to the defaults, too.
+if (METRICS_INDEX !== 'metrics' || EVENTS_INDEX !== 'main' || fs.existsSync(METRICS_OUT)) {
+  fs.writeFileSync(METRICS_OUT, JSON.stringify(metrics, null, 2) + '\n');
+  console.log(`wrote ${path.relative(ROOT, METRICS_OUT)}`);
+}
 
-console.log(`index: ${EVENTS_INDEX}  sourcetype: ${SOURCETYPE}`);
+console.log(`metrics: ${METRICS_INDEX}  events: ${EVENTS_INDEX}  sourcetype: ${SOURCETYPE}`);
 console.log(`data sources: ${Object.keys(dash.dataSources).length} (${rewritten} rewritten to stats, ${Object.keys(dash.dataSources).length - rewritten} copied)`);
 console.log(`visualizations + layout copied verbatim: ${Object.keys(dash.visualizations).length} viz`);
 console.log(`wrote ${path.relative(ROOT, OUT)}`);

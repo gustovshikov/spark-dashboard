@@ -525,6 +525,10 @@ pub struct EngineSnapshot {
     /// Zero for older snapshots with no sample clock.
     #[serde(default)]
     pub sampled_at_ms: u64,
+    /// Collector-local monotonic read time for deltas, never a display date.
+    /// Zero means no measured interval (legacy or not yet sampled).
+    #[serde(default)]
+    pub sampled_mono_ms: u64,
     /// Process-local counter continuity marker. Zero for older snapshots.
     #[serde(default)]
     pub launch_generation: u64,
@@ -654,6 +658,9 @@ pub trait EngineAdapter: Send + Sync {
     async fn health_check(&self) -> EngineStatus;
     async fn get_model_info(&self) -> ModelResolution;
     async fn get_metrics(&self) -> Option<EngineMetrics>;
+    /// Forget launch-specific measurements before sampling a recovered server.
+    /// Stateless adapters and independent request-history cursors need no reset.
+    fn reset_launch(&mut self) {}
     /// Did the last successful scrape see a restart? Initial warmup alone
     /// isn't a restart, and counters can reset even while still warming.
     async fn counters_reset(&self) -> bool {
@@ -914,6 +921,7 @@ impl EngineState {
             .map(|m| m.reported_only(&metric_groups));
         EngineSnapshot {
             sampled_at_ms: 0,
+            sampled_mono_ms: 0,
             launch_generation: self.launch_generation,
             engine_type: self.adapter.engine_type(),
             endpoint: self.adapter.endpoint().to_string(),
@@ -948,6 +956,7 @@ impl EngineState {
         self.needs_detection = (success && self.consecutive_failures > 0)
             || (health == EngineStatus::Loading && self.model_attempted_at.is_some());
         if self.needs_detection {
+            self.adapter.reset_launch();
             self.invalidate_model_cache();
         }
         self.record_probe_result(success);
@@ -969,6 +978,10 @@ impl EngineState {
             None
         };
 
+        // The exporter receives serialized snapshots, sometimes skipping or
+        // repeating a poll. Stamp the read here, not at export time.
+        static ORIGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        let sampled_mono_ms = ORIGIN.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1;
         let sampled_at_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -1020,6 +1033,7 @@ impl EngineState {
         }
         let mut snapshot = self.snapshot(status, model, metrics);
         snapshot.sampled_at_ms = sampled_at_ms;
+        snapshot.sampled_mono_ms = sampled_mono_ms;
         snapshot.metrics_disabled = metrics_disabled;
         snapshot.recent_requests = recent_requests;
         snapshot
@@ -1082,7 +1096,7 @@ fn should_keep_row(seeded: bool, stopped_too_long: bool, misattached: bool) -> b
 /// is saved.
 fn seed_adopted(
     engine_map: &mut HashMap<(EngineType, String), EngineState>,
-    seen: std::collections::HashSet<&str>,
+    seen: std::collections::HashSet<String>,
     adopted: &endpoints::AdoptedEndpoints,
     client: &reqwest::Client,
 ) -> usize {
@@ -1376,11 +1390,65 @@ fn register_detection<'a>(
     state
 }
 
-async fn bounded_detection(
-    scan: impl std::future::Future<Output = Vec<detector::DetectedEngine>>,
-    budget: Duration,
-) -> Option<Vec<detector::DetectedEngine>> {
-    tokio::time::timeout(budget, scan).await.ok()
+fn reconcile_registrations(
+    engine_map: &mut HashMap<(EngineType, String), EngineState>,
+    discovered_keys: &mut HashMap<String, String>,
+    detected: detector::DetectionPass,
+    adopted: &endpoints::AdoptedEndpoints,
+    client: &reqwest::Client,
+    override_keys: &std::collections::HashSet<(EngineType, String)>,
+) {
+    for d in &detected.engines {
+        let state = register_detection(engine_map, discovered_keys, d, client, override_keys);
+
+        if adopt_container(state, d.container_id.as_deref()) {
+            tracing::info!(
+                "Engine at {} resolved to container {:?}",
+                d.endpoint,
+                d.container_id,
+            );
+        }
+        // Attach (or re-attach after a container change) the log
+        // tail that feeds per-request rows for vLLM/llama.cpp.
+        request_log::ensure(
+            &mut state.request_log,
+            &d.engine_type,
+            d.container_id.as_deref(),
+            d.log_file.as_deref(),
+        );
+    }
+
+    // Settings remains authoritative even if local discovery times out.
+    // On a partial pass retain the prior type claim instead of inventing
+    // another engine on the same endpoint.
+    let seen = if detected.complete {
+        detected
+            .engines
+            .iter()
+            .map(|d| d.endpoint.clone())
+            .collect()
+    } else {
+        engine_map
+            .iter()
+            .filter(|(_, state)| state.last_detected.is_some())
+            .map(|((_, endpoint), _)| endpoint.clone())
+            .collect()
+    };
+    seed_adopted(engine_map, seen, adopted, client);
+
+    // Engines absent from this pass (stopped, restarting, probe
+    // blip) keep emitting snapshots through the grace period, but
+    // their PIDs are stale — the OS may recycle one onto an
+    // unrelated GPU process, turning the badge into a confident
+    // wrong guess. Clear them: empty = unknown = no badge.
+    if detected.complete {
+        let detected_keys = detected
+            .engines
+            .into_iter()
+            .map(|d| (d.engine_type, d.endpoint))
+            .collect();
+        clear_stale_pids(engine_map, &detected_keys);
+    }
 }
 
 /// Runs the engine detection and metrics collection loop.
@@ -1455,6 +1523,7 @@ pub async fn engine_collector_loop(
         );
     }
 
+    let mut discovery = detector::Discovery::default();
     let mut detection_interval = crate::metrics::collection_interval(Duration::from_secs(5));
     let mut poll_interval = tokio::time::interval(Duration::from_secs(1));
     // Do not replay several missed reads back-to-back after a slow probe.
@@ -1473,41 +1542,13 @@ pub async fn engine_collector_loop(
 
                 // A timed-out pass says nothing about which engines disappeared.
                 // Keep their registrations and PIDs, but still honor key revocations below.
-                let detected = bounded_detection(
-                    detector::detect_engines(&sys, &client, &api_keys),
-                    Duration::from_secs(4),
+                let detected = detector::detect_engines(
+                    &sys, &client, &api_keys, &mut discovery, Duration::from_secs(4),
                 ).await;
-
-                for d in detected.iter().flatten() {
-                    let state = register_detection(
-                        &mut engine_map, &mut discovered_keys, d, &client, &override_keys,
-                    );
-
-                    if adopt_container(state, d.container_id.as_deref()) {
-                        tracing::info!(
-                            "Engine at {} resolved to container {:?}",
-                            d.endpoint,
-                            d.container_id,
-                        );
-                    }
-                    // Attach (or re-attach after a container change) the log
-                    // tail that feeds per-request rows for vLLM/llama.cpp.
-                    request_log::ensure(
-                        &mut state.request_log,
-                        &d.engine_type,
-                        d.container_id.as_deref(),
-                        d.log_file.as_deref(),
-                    );
-                }
-
-                // Endpoints the operator adopted in the Settings dialog, so an
-                // engine on another host is polled without a restart.
-                if let Some(pass) = &detected {
-                    let seen = pass.iter().map(|d| d.endpoint.as_str()).collect();
-                    seed_adopted(&mut engine_map, seen, &*adopted.read().await, &client);
-                } else {
-                    tracing::debug!("Engine detection timed out; retaining previous registrations");
-                }
+                reconcile_registrations(
+                    &mut engine_map, &mut discovered_keys, detected,
+                    &*adopted.read().await, &client, &override_keys,
+                );
 
                 // Give every known engine the key it should be polled with
                 // today, and rebuild an adapter whose key changed. The Settings
@@ -1562,16 +1603,6 @@ pub async fn engine_collector_loop(
                     );
                     state.api_key = api_key;
                     state.api_key_source = api_key_source;
-                }
-
-                // Engines absent from this pass (stopped, restarting, probe
-                // blip) keep emitting snapshots through the grace period, but
-                // their PIDs are stale — the OS may recycle one onto an
-                // unrelated GPU process, turning the badge into a confident
-                // wrong guess. Clear them: empty = unknown = no badge.
-                if let Some(pass) = detected {
-                    let detected_keys = pass.into_iter().map(|d| (d.engine_type, d.endpoint)).collect();
-                    clear_stale_pids(&mut engine_map, &detected_keys);
                 }
             }
 
@@ -1687,17 +1718,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn incomplete_detection_still_registers_settings_and_keeps_known_launches() {
+        let local = "http://localhost:30000".to_string();
+        let remote = "http://remote:8000".to_string();
+        let adopted = endpoints::AdoptedEndpoints::from([
+            (local.clone(), EngineType::Vllm),
+            (remote.clone(), EngineType::Vllm),
+        ]);
+        let mut prior = state();
+        prior.last_detected = Some(Instant::now());
+        prior.pids = vec![42];
+        let key = (EngineType::Sglang, local.clone());
+        let mut map = HashMap::from([(key.clone(), prior)]);
+        let mut keys = HashMap::from([(local.clone(), "fixture".to_string())]);
+        let client = client();
+        let mut generation = None;
+        for _ in 0..2 {
+            let pass = detector::bounded_detection(
+                [std::future::pending()],
+                &mut 0,
+                tokio::time::Instant::now() + Duration::from_millis(10),
+            )
+            .await;
+            reconcile_registrations(
+                &mut map,
+                &mut keys,
+                pass,
+                &adopted,
+                &client,
+                &Default::default(),
+            );
+            let new = map
+                .get(&(EngineType::Vllm, remote.clone()))
+                .expect("adopted while discovery stalled");
+            assert_eq!(new.adapter.endpoint(), remote);
+            assert_eq!(
+                *generation.get_or_insert(new.launch_generation),
+                new.launch_generation
+            );
+            assert_eq!(map.len(), 2, "do not duplicate a known local endpoint");
+            assert_eq!(map[&key].pids, [42]);
+            assert_eq!(keys[&local], "fixture");
+        }
+    }
+
+    #[tokio::test]
     async fn detection_timeout_is_not_an_empty_scan() {
         let budget = Duration::from_millis(10);
-        let stalled = bounded_detection(std::future::pending(), budget);
+        let mut cursor = 0;
+        let deadline = || tokio::time::Instant::now() + budget;
+        let stalled =
+            detector::bounded_detection([std::future::pending()], &mut cursor, deadline());
         let result = tokio::time::timeout(Duration::from_secs(1), stalled)
             .await
             .expect("discovery blocked engine polling");
-        assert!(result.is_none());
-        assert!(bounded_detection(async { vec![] }, budget)
-            .await
-            .unwrap()
-            .is_empty());
+        assert!(!result.complete);
+        assert!(result.engines.is_empty());
+        let empty = detector::bounded_detection(
+            std::iter::empty::<std::future::Pending<_>>(),
+            &mut cursor,
+            deadline(),
+        )
+        .await;
+        assert!(empty.complete);
+        assert!(empty.engines.is_empty());
     }
 
     /// Minimal adapter so `EngineState` can be constructed in tests. Only the
@@ -1957,6 +2041,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn recovery_breaks_rate_and_warmup_baselines_even_with_higher_counters() {
+        let count = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let served = count.clone();
+        let server = test_server::TestServer::start(move |r| {
+            let n = served.load(Ordering::SeqCst);
+            // Advance enough requests per scrape to exercise active rates
+            // on both launches, even with a custom warmup threshold.
+            let requests = n.saturating_mul(common::warmup_skip_from_env().max(1));
+            match r.path.as_str() {
+                "/health" if n == 3 => (503, String::new()),
+                "/health" => (200, String::new()),
+                "/metrics" => (200, format!(
+                    "vllm:time_to_first_token_seconds_count {requests}\nvllm:generation_tokens_total {n}0\nvllm:prompt_tokens_total {n}5\n"
+                )),
+                "/v1/models" => (200, r#"{"data":[{"id":"same"}]}"#.into()),
+                _ => (404, String::new()),
+            }
+        }).await;
+        let adapter = create_adapter(
+            EngineType::Vllm,
+            server.url.clone(),
+            reqwest::Client::new(),
+            None,
+            None,
+        );
+        let mut state = EngineState::new(adapter, DeploymentMode::Native);
+        for n in 0..=6 {
+            count.store(n, Ordering::SeqCst);
+            let snapshot = state.poll().await;
+            if n == 3 {
+                assert!(snapshot.metrics.is_none());
+                continue;
+            }
+            let m = snapshot.metrics.unwrap();
+            if n == 2 || n == 6 {
+                assert!(m.tokens_per_sec.is_some_and(|v| v > 0.0));
+                assert!(m.avg_prompt_tokens_per_sec.is_some());
+            }
+            if n == 4 {
+                assert_eq!(m.total_generation_tokens, Some(40));
+                assert_eq!(m.tokens_per_sec, None);
+                assert_eq!(m.prompt_tokens_per_sec, None);
+                assert_eq!(m.avg_tokens_per_sec, None);
+                assert_eq!(m.avg_prompt_tokens_per_sec, None);
+                assert_eq!(m.warming_up, common::warmup_skip_from_env() != 0);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn manual_vllm_refreshes_model_once_per_reset_or_recovery() {
         let launch = Arc::new(std::sync::Mutex::new(("first", 0)));
         let served = launch.clone();
@@ -2111,6 +2245,7 @@ mod tests {
         for _ in 0..2 {
             let snapshot = s.poll().await;
             assert!(snapshot.sampled_at_ms > 0);
+            assert!(snapshot.sampled_mono_ms > 0);
             assert_eq!(snapshot.status, EngineStatus::Loading);
             assert!(snapshot.model.is_none());
             assert_eq!(snapshot.model_metadata_error, None);
@@ -2688,6 +2823,7 @@ mod tests {
                     "model_metadata_error",
                     "recent_requests",
                     "sampled_at_ms",
+                    "sampled_mono_ms",
                     "status",
                 ],
                 "{engine_type}"
@@ -2894,7 +3030,7 @@ mod tests {
         let mut map = HashMap::new();
         let adopted =
             endpoints::AdoptedEndpoints::from([("http://h:30000".to_string(), EngineType::Vllm)]);
-        let seen = std::collections::HashSet::from(["http://h:30000"]);
+        let seen = std::collections::HashSet::from(["http://h:30000".to_string()]);
         assert_eq!(seed_adopted(&mut map, seen, &adopted, &client()), 0);
         assert!(map.is_empty());
 

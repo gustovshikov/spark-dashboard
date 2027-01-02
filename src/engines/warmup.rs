@@ -95,10 +95,21 @@ impl WarmupTracker {
         }
     }
 
+    pub(super) fn reset_launch(&mut self) {
+        *self = Self::new(self.skip_requests, self.trigger_key);
+    }
+
     /// Process a single `/metrics` poll and return the metrics adjusted for
     /// warmup. Mutates internal state (initial cursor, baseline snapshot,
     /// regression resets).
     pub fn observe(&mut self, parsed: &ParsedMetrics) -> WarmupOutput {
+        // A missing trigger can mean no requests yet. A malformed one is
+        // not a zero and must not establish or reset the attach cursor.
+        let current_total = if parsed.counters.contains_key(self.trigger_key) {
+            parsed.lifetime_total(self.trigger_key)
+        } else {
+            Some(0)
+        };
         // Filter before subtraction: max(0, NaN) would fabricate a zero.
         let mut cleaned;
         let parsed = if parsed.counters.values().all(|&v| valid_counter(v)) {
@@ -108,11 +119,6 @@ impl WarmupTracker {
             cleaned.counters.retain(|_, v| valid_counter(*v));
             &cleaned
         };
-        let current_total = parsed
-            .counters
-            .get(self.trigger_key)
-            .map(|v| *v as u64)
-            .unwrap_or(0);
 
         self.counters_reset = parsed.counters.iter().any(|(key, current)| {
             self.last_counters
@@ -145,7 +151,7 @@ impl WarmupTracker {
         }
         if self.counters_reset {
             self.state = WarmupState::Warming {
-                initial_total: Some(current_total),
+                initial_total: current_total,
             };
             return WarmupOutput {
                 warming_up: true,
@@ -156,6 +162,17 @@ impl WarmupTracker {
 
         match &self.state {
             WarmupState::Warming { initial_total } => {
+                let current_total = match current_total {
+                    Some(total) => total,
+                    None if self.skip_requests == 0 => 0,
+                    None => {
+                        return WarmupOutput {
+                            warming_up: true,
+                            just_transitioned: false,
+                            adjusted: clone_passthrough(parsed),
+                        }
+                    }
+                };
                 // First poll captures the cursor; subsequent polls measure
                 // progress against it. With `skip_requests = 0` the cursor is
                 // captured and the threshold check below transitions the
@@ -445,6 +462,17 @@ mod tests {
     }
 
     #[test]
+    fn invalid_lifetime_counters_do_not_move_the_warmup_cursor() {
+        let mut t = WarmupTracker::new(2, TRIGGER_COUNT_KEY);
+        let scrape = |v| metrics(&[(TRIGGER_COUNT_KEY, v)], &[], &[]);
+        assert!(t.observe(&scrape(f64::NAN)).warming_up);
+        assert!(t.observe(&scrape(50.0)).warming_up);
+        assert!(t.observe(&scrape(-1.0)).warming_up);
+        assert!(t.observe(&scrape(51.0)).warming_up);
+        assert!(t.observe(&scrape(52.0)).just_transitioned);
+    }
+
+    #[test]
     fn warming_regression_resets_initial_cursor() {
         let mut t = WarmupTracker::new(3, TRIGGER_COUNT_KEY);
         let _ = t.observe(&metrics(&[(TRIGGER_COUNT_KEY, 10.0)], &[], &[]));
@@ -527,7 +555,13 @@ mod tests {
         let scrape = |v| metrics(&[("vllm_generation_tokens_total", v)], &[], &[]);
         t.observe(&scrape(100.0));
         t.observe(&scrape(150.0));
-        for invalid in [f64::INFINITY, -1.0, f64::NAN] {
+        for invalid in [
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            -1.0,
+            f64::NAN,
+            u64::MAX as f64,
+        ] {
             assert!(t.observe(&scrape(invalid)).adjusted.counters.is_empty());
             assert!(!t.counters_reset);
         }
