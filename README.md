@@ -788,7 +788,7 @@ the layout document never carries the token.
     **Metrics index**, which must be a metrics-type index (`datatype = metric`).
     The engine names itself in `inference_engine` and `model` fields, which a
     metrics index indexes as searchable dimensions: `mstats
-    avg(tokens_per_sec) WHERE index=ai-perf AND inference_engine=vllm`.
+    avg(tokens_per_sec) WHERE index=metrics AND inference_engine=vllm`.
     Compact, and what the shipped Splunk dashboards query with `mstats`. A
     standard index accepts these and indexes nothing.
   - **Plain events** — one JSON event per engine into the **Events index**,
@@ -864,7 +864,7 @@ topology for reaching HEC from outside the LAN — see
    to both indexes below, in the app context your dashboards will live in.
 3. **Create the indexes.**
    - **Metric events** mode needs a metrics-type index (`datatype = metric`
-     in `indexes.conf`) — the shipped dashboards query `ai-perf`. A standard
+     in `indexes.conf`) — the packaged Metrics view queries `metrics`. A standard
      index *accepts* metric events and indexes nothing: `mstats` over it
      silently returns empty.
    - **Plain events** mode needs only an ordinary index. HEC auto-extracts
@@ -887,7 +887,7 @@ topology for reaching HEC from outside the LAN — see
 
    ```
    sourcetype=spark_dashboard_startup                          # build stamp landed
-   | mstats avg(tokens_per_sec) WHERE index=ai-perf AND inference_engine=vllm
+   | mstats avg(tokens_per_sec) WHERE index=metrics AND inference_engine=vllm
    sourcetype=spark_dashboard | stats avg(tokens_per_sec) by model    # plain-events mode
    ```
 
@@ -895,15 +895,24 @@ topology for reaching HEC from outside the LAN — see
    the header's HEC badge reports the same truth.
 
 **The shipped Splunk app.** `Splunk-App/` is an installable app with two
-Dashboard Studio 3.0 dashboards over this data: **Spark Dashboard** — a
-rebuild of the web UI (`mstats` over the metrics index) — and **Spark
-Dashboard (Events)** (`stats` over plain events), the twin *generated* from
+Dashboard Studio 3.0 dashboards over this data: **Spark Dashboard (Metrics)**
+(`mstats` over the metrics index) and **Spark Dashboard** (`stats` over plain
+events, the default view), the twin *generated* from
 the canonical definition by `Splunk-App/tools/to-events-mode.js` so the two
-cannot drift. Install:
+cannot drift. The packaged views now match the exporter defaults (`metrics`
+for measurements, `main` for plain events and GPU events). **Before upgrading**,
+keep your existing indexes by regenerating the views with their actual names;
+this does not change the exporter or move data. For example:
+
+```bash
+(cd Splunk-App && METRICS_INDEX=ai-perf EVENTS_INDEX=ai-perf-events node tools/to-events-mode.js)
+```
+
+Install the matching app directory or package:
 
 ```bash
 cp -r Splunk-App/app/spark_dashboard $SPLUNK/etc/apps/
-# or upload Splunk-App/spark_dashboard.tgz via Settings → Manage Apps →
+# or package this directory and upload the archive via Settings → Manage Apps →
 # Install app from file — required on supervisor/node-arch builds, where
 # apps dropped into etc/apps/ do not self-register
 $SPLUNK/bin/splunk restart   # conf reload is not sufficient on 10.4 node-arch
