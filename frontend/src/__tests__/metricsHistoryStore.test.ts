@@ -304,6 +304,23 @@ describe('MetricsHistoryStore per-series subscriptions', () => {
 })
 
 describe('MetricsHistoryStore latest snapshot', () => {
+  it('preserves optional host swap, fractional pressure and the engine sample clock', () => {
+    const store = new MetricsHistoryStore()
+    store.ingest(makeSnapshot(1000))
+    expect(store.latest()?.memory.swap_total_bytes).toBeUndefined()
+
+    const engine: EngineSnapshot = { ...makeEngine(null), sampled_mono_ms: 251 }
+    const snapshot = makeSnapshot(2000, { engines: [engine] })
+    snapshot.memory.swap_total_bytes = null
+    snapshot.memory.swap_used_bytes = 0
+    snapshot.memory.pressure_some_avg10_percent = 0.04
+    store.ingest(snapshot)
+    expect(store.latest()?.memory.swap_total_bytes).toBeNull()
+    expect(store.latest()?.memory.swap_used_bytes).toBe(0)
+    expect(store.latest()?.memory.pressure_some_avg10_percent).toBe(0.04)
+    expect(store.latest()?.engines[0].sampled_mono_ms).toBe(251)
+  })
+
   it('holds nothing before the first ingest and the newest snapshot after', () => {
     const store = new MetricsHistoryStore()
     expect(store.latest()).toBeNull()
