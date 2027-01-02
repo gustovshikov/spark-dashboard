@@ -1,17 +1,16 @@
 # Running spark-dashboard with Docker
 
-Containers are a first-class deployment path, peer to the `cargo install` +
-systemd route. The image is published multi-arch (`linux/amd64`, `linux/arm64`)
-to **`ghcr.io/niklasfrick/spark-dashboard`**, tagged `:vX.Y.Z`, `:vX.Y`, and
-`:latest`.
+Build this Splunk-enabled fork from the checkout. The original project's
+published image does not provide this fork's HEC support.
 
 ## Quick start
 
 ```bash
+docker build -f deploy/docker/Dockerfile -t spark-dashboard:local .
 docker run --rm --gpus all --pid=host -p 3000:3000 \
   -v /var/run/docker.sock:/var/run/docker.sock:ro \
   --group-add "$(getent group docker | cut -d: -f3)" \
-  ghcr.io/niklasfrick/spark-dashboard:latest
+  spark-dashboard:local
 ```
 
 The dashboard is served on port 3000. `--group-add` joins the host's docker
@@ -37,22 +36,14 @@ Configure it with a `.env` file (copy [`.env.docker.example`](./.env.docker.exam
 cd deploy/docker
 cp .env.docker.example .env
 # set DOCKER_GID — see "The DOCKER_GID gotcha" below
-docker compose up -d
+docker compose up -d --build
 docker compose logs -f spark-dashboard
 ```
 
-By default Compose **pulls** `ghcr.io/niklasfrick/spark-dashboard:latest`. To
-build from a local checkout instead:
-
-```bash
-docker compose build && docker compose up -d
-```
-
-Pin a specific version or a dev tag with `SPARK_DASHBOARD_IMAGE` in `.env`:
-
-```bash
-SPARK_DASHBOARD_IMAGE=ghcr.io/niklasfrick/spark-dashboard:v0.10.0
-```
+Compose uses `spark-dashboard:local` and never pulls the application image.
+To use another Splunk-enabled build, load or pull it explicitly, set
+`SPARK_DASHBOARD_IMAGE` to its local tag and run `docker compose up -d`
+without `--build`.
 
 ## Networking modes
 
@@ -168,7 +159,7 @@ All are optional; defaults match the binary. Set them in `.env`.
 | Variable                            | Default     | Purpose                                              |
 | ----------------------------------- | ----------- | ---------------------------------------------------- |
 | `DOCKER_GID`                        | `999`       | Host docker group GID for socket access (see below). |
-| `SPARK_DASHBOARD_IMAGE`             | `…:latest`  | Image Compose runs when not building from source.    |
+| `SPARK_DASHBOARD_IMAGE`             | `spark-dashboard:local` | Local image tag. |
 | `SPARK_DASHBOARD_PORT`              | `3000`      | Listen port.                                         |
 | `SPARK_DASHBOARD_BIND`              | `0.0.0.0`   | Bind address.                                        |
 | `SPARK_DASHBOARD_POLL_INTERVAL`     | `1000`      | Metrics polling interval (ms).                       |
@@ -228,10 +219,9 @@ binary's own `healthcheck` subcommand instead of shelling out to `wget`.
 ## Updating
 
 ```bash
-docker compose pull && docker compose up -d
+# From deploy/docker in the updated checkout, with the default local tag:
+docker compose up -d --build
 ```
-
-Or pin to a new explicit `SPARK_DASHBOARD_IMAGE` tag and re-run `up -d`.
 
 ## Building / testing locally
 
